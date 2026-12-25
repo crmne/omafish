@@ -1,0 +1,722 @@
+"""Regression tests for Omarchy Fish tab completions and inline command-tree autosuggestions."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+COMPLETION_FILE = REPO_ROOT / "completions/omarchy.fish"
+CONF_FILE = REPO_ROOT / "conf.d/omarchy-autosuggest.fish"
+README_FILE = REPO_ROOT / "README.md"
+FISH = shutil.which("fish")
+TMUX = shutil.which("tmux")
+
+
+def write_omarchy_fixture(bin_dir: Path, extra_commands: list[dict] | None = None) -> Path:
+    commands = [
+        {
+            "route": "omarchy agent",
+            "routes": ["omarchy agent"],
+            "group": "agent",
+            "name": "",
+            "summary": "Manage coding agents",
+            "args": "",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy theme set",
+            "routes": ["omarchy theme set"],
+            "group": "theme",
+            "name": "set",
+            "summary": "Apply an installed theme",
+            "args": "<theme-name>",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy theme current",
+            "routes": ["omarchy theme current"],
+            "group": "theme",
+            "name": "current",
+            "summary": "Print active theme name",
+            "args": "",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy update",
+            "routes": ["omarchy update"],
+            "group": "update",
+            "name": "",
+            "summary": "Update Omarchy and packages",
+            "args": "[--channel stable|rc|edge|dev]",
+            "aliases": ["omarchy up"],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy secret-internal",
+            "routes": ["omarchy secret-internal"],
+            "group": "secret",
+            "name": "internal",
+            "summary": "Hidden internal route",
+            "args": "",
+            "aliases": [],
+            "hidden": True,
+        },
+        {
+            "route": "omarchy models",
+            "routes": ["omarchy models"],
+            "group": "models",
+            "name": "",
+            "summary": "Run open models locally",
+            "args": "use <best|recipe> [text|image] | list [--json] | status [--json]",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy bar",
+            "routes": ["omarchy bar"],
+            "group": "bar",
+            "name": "",
+            "summary": "Configure top bar widgets",
+            "args": "put <id> [placement] | position [top|bottom|left|right]",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy hyprland monitor scaling",
+            "routes": ["omarchy hyprland monitor scaling"],
+            "group": "hyprland",
+            "name": "monitor-scaling",
+            "summary": "Adjust display scaling",
+            "args": "[--monitor NAME] <up|down>",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy reminder",
+            "routes": ["omarchy reminder"],
+            "group": "reminder",
+            "name": "",
+            "summary": "Schedule desktop reminders",
+            "args": "<minutes> [message] | -i|--interactive | show [-j|--json] | clear",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy audio mv7plus tone",
+            "routes": ["omarchy audio mv7plus tone"],
+            "group": "audio",
+            "name": "mv7plus-tone",
+            "summary": "Set microphone tone preset",
+            "args": "[-100..100|dark|natural|bright]",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy display mode",
+            "routes": ["omarchy display mode"],
+            "group": "display",
+            "name": "mode",
+            "summary": "Unbracketed value flag route",
+            "args": "--monitor <name> <up|down>",
+            "aliases": [],
+            "hidden": False,
+        },
+        {
+            "route": "omarchy theme open",
+            "routes": ["omarchy theme open"],
+            "group": "theme",
+            "name": "open",
+            "summary": "Open theme by name or directory",
+            "args": "<name|dir>",
+            "aliases": [],
+            "hidden": False,
+        },
+    ]
+    if extra_commands:
+        commands.extend(extra_commands)
+
+    payload_json = json.dumps({"commands": commands})
+    script = (
+        "#!/bin/sh\n"
+        'GROUP_DESCRIPTIONS_TABLE() {\n'
+        'GROUP_DESCRIPTIONS[theme]="Theme management"\n'
+        'GROUP_DESCRIPTIONS[bar]="Bar layout and widgets"\n'
+        '}\n'
+        'if [ "$1" = "commands" ] && [ "$2" = "--json" ]; then\n'
+        "cat <<'JSON'\n"
+        f"{payload_json}\n"
+        "JSON\n"
+        "exit 0\n"
+        "fi\n"
+        'if [ "$1" = "theme" ] && [ "$2" = "list" ]; then\n'
+        "printf 'Tokyo Night\\nCatppuccin\\n'\n"
+        "exit 0\n"
+        "fi\n"
+        'if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then\n'
+        "printf '[{\"id\":\"omarchy.clock\",\"name\":\"Clock\"}]\\n'\n"
+        "exit 0\n"
+        "fi\n"
+        "exit 0\n"
+    )
+    omarchy_bin = bin_dir / "omarchy"
+    omarchy_bin.write_text(script, encoding="utf-8")
+    omarchy_bin.chmod(0o755)
+    return omarchy_bin
+
+
+@unittest.skipUnless(FISH, "fish shell is required")
+class OmarchyCompletionsTests(unittest.TestCase):
+    def test_noninteractive_plugin_sourcing_does_not_return_from_fisher(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file(), f"Missing {COMPLETION_FILE}")
+        self.assertTrue(CONF_FILE.is_file(), f"Missing {CONF_FILE}")
+
+        for target in (COMPLETION_FILE, CONF_FILE):
+            syntax = subprocess.run([FISH, "--no-execute", str(target)], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-c",
+                    'function install_plugin; source "$argv[1]"; echo completed; end; install_plugin "$argv[1]"',
+                    str(target),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "completed")
+
+    def test_missing_omarchy_is_silent_noop(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file())
+        self.assertTrue(CONF_FILE.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            isolated_bin = Path(td) / "no_omarchy_bin"
+            isolated_bin.mkdir(parents=True, exist_ok=True)
+            (isolated_bin / "fish").symlink_to(Path(FISH).resolve())
+
+            res = subprocess.run(
+                [
+                    str(isolated_bin / "fish"),
+                    "--no-config",
+                    "-i",
+                    "-c",
+                    'fish_default_key_bindings; source "$argv[1]"; source "$argv[2]"; '
+                    'if functions -q __omarchy_install_autosuggest_bindings; __omarchy_install_autosuggest_bindings; end; '
+                    'bind space 2>/dev/null || true',
+                    str(COMPLETION_FILE),
+                    str(CONF_FILE),
+                ],
+                env={"PATH": str(isolated_bin), "HOME": td, "XDG_CACHE_HOME": str(Path(td) / "cache")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stderr.strip(), "")
+            self.assertNotIn("__omarchy_autosuggest_", res.stdout)
+
+    def test_opt_out_disables_keybinding_wrapping_but_keeps_tab_completions(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file())
+        self.assertTrue(CONF_FILE.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-i",
+                    "-c",
+                    'set -g omarchy_fish_autosuggest 0; fish_default_key_bindings; '
+                    'source "$argv[1]"; source "$argv[2]"; '
+                    'if functions -q __omarchy_install_autosuggest_bindings; __omarchy_install_autosuggest_bindings; end; '
+                    'echo "BIND:"(bind space 2>/dev/null || true); '
+                    'complete --do-complete "omarchy "',
+                    str(COMPLETION_FILE),
+                    str(CONF_FILE),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("__omarchy_autosuggest_", res.stdout)
+            self.assertIn("theme\t", res.stdout)
+
+    def test_completions_cover_subcommands_aliases_hidden_flags_and_dynamic_values(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                source "$argv[1]"
+                echo "=== ROOT ==="
+                complete --do-complete "omarchy "
+                echo "=== MODELS ==="
+                complete --do-complete "omarchy models "
+                echo "=== BAR_PUT_POS ==="
+                complete --do-complete "omarchy bar put omarchy.clock "
+                echo "=== THEME_SET ==="
+                complete --do-complete "omarchy theme set "
+                echo "=== SCALING_FLAGS ==="
+                complete --do-complete "omarchy hyprland monitor scaling --"
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            sections: dict[str, str] = {}
+            cur_sec = ""
+            for line in res.stdout.splitlines():
+                if line.startswith("=== ") and line.endswith(" ==="):
+                    cur_sec = line[4:-4]
+                    sections[cur_sec] = ""
+                else:
+                    sections[cur_sec] = sections.get(cur_sec, "") + line + "\n"
+
+            self.assertIn("theme\tTheme management", sections["ROOT"])
+            self.assertIn("up\t", sections["ROOT"])
+            self.assertIn("commands\t", sections["ROOT"])
+            self.assertNotIn("secret", sections["ROOT"])
+
+            self.assertIn("use\t", sections["MODELS"])
+            self.assertIn("list\t", sections["MODELS"])
+            self.assertIn("status\t", sections["MODELS"])
+
+            self.assertIn("center", sections["BAR_PUT_POS"])
+            self.assertIn("Tokyo Night", sections["THEME_SET"])
+            self.assertIn("--monitor", sections["SCALING_FLAGS"])
+
+    def test_cache_invalidates_when_omarchy_bin_changes(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            cache_dir = tmp / "cache"
+            omarchy_bin = write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(cache_dir),
+            )
+
+            first = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn("freshroute", first.stdout)
+            self.assertTrue((cache_dir / "omarchy/fish-completions-v1.fish").is_file())
+
+            # Advance mtime on `omarchy` binary and add a brand-new command route.
+            write_omarchy_fixture(
+                bin_dir,
+                extra_commands=[
+                    {
+                        "route": "omarchy freshroute",
+                        "routes": ["omarchy freshroute"],
+                        "group": "freshroute",
+                        "name": "",
+                        "summary": "Newly added route after update",
+                        "args": "",
+                        "aliases": [],
+                        "hidden": False,
+                    }
+                ],
+            )
+            future = time.time() + 10
+            os.utime(omarchy_bin, (future, future))
+            os.utime(bin_dir, (future, future))
+
+            second = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("freshroute\t", second.stdout)
+
+    @unittest.skipUnless(TMUX, "tmux is required for interactive gray-prediction terminal test")
+    def test_interactive_inline_gray_predictions_in_tmux(self) -> None:
+        self.assertTrue(COMPLETION_FILE.is_file())
+        self.assertTrue(CONF_FILE.is_file())
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+
+            (tmp / "cache/fish/generated_completions").mkdir(parents=True)
+            xdg_cfg = tmp / "config"
+            (xdg_cfg / "fish/completions").mkdir(parents=True)
+            (xdg_cfg / "fish/conf.d").mkdir(parents=True)
+            shutil.copy2(COMPLETION_FILE, xdg_cfg / "fish/completions/omarchy.fish")
+            shutil.copy2(CONF_FILE, xdg_cfg / "fish/conf.d/omarchy-autosuggest.fish")
+
+            sock = f"omarchy_unit_{os.getpid()}"
+            try:
+                cmd = (
+                    f"env HOME={tmp} XDG_CONFIG_HOME={xdg_cfg} XDG_CACHE_HOME={tmp / 'cache'} "
+                    f"PATH={bin_dir}:{os.environ.get('PATH', '')} {FISH} --private"
+                )
+                subprocess.run([TMUX, "-L", sock, "new-session", "-d", "-x", "120", "-y", "25", cmd], check=True)
+                time.sleep(0.6)
+
+                def pane_last_line() -> str:
+                    out = subprocess.check_output([TMUX, "-L", sock, "capture-pane", "-p"], text=True)
+                    non_empty = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                    return non_empty[-1] if non_empty else ""
+
+                subprocess.run([TMUX, "-L", sock, "send-keys", "omarchy th"], check=True)
+                time.sleep(0.5)
+                self.assertTrue(pane_last_line().endswith("omarchy theme"), pane_last_line())
+
+                subprocess.run([TMUX, "-L", sock, "send-keys", "Right"], check=True)
+                time.sleep(0.3)
+                # Must not show stale alphabetical `[agent]` on trailing space
+                self.assertTrue(pane_last_line().endswith("omarchy theme"), pane_last_line())
+
+                subprocess.run([TMUX, "-L", sock, "send-keys", "s"], check=True)
+                time.sleep(0.35)
+                self.assertTrue(pane_last_line().endswith("omarchy theme set"), pane_last_line())
+
+                subprocess.run([TMUX, "-L", sock, "send-keys", "Right", "Tok"], check=True)
+                time.sleep(0.4)
+                self.assertIn("omarchy theme set Tokyo\\ Night", pane_last_line())
+            finally:
+                subprocess.run([TMUX, "-L", sock, "kill-server"], capture_output=True)
+
+    def test_wrap_bind_preserves_sets_mode_and_silent_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"), PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-i",
+                    "-c",
+                    'fish_vi_key_bindings; '
+                    'bind -M insert --silent -m default ctrl-n accept-autosuggestion; '
+                    'source "$argv[1]"; emit fish_prompt; '
+                    'bind -M insert --user ctrl-n',
+                    str(CONF_FILE),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("__omarchy_autosuggest_pre_clear", res.stdout)
+            self.assertTrue("-m default" in res.stdout or "--sets-mode default" in res.stdout, res.stdout)
+
+    def test_opt_out_in_config_fish_respected_after_early_conf_d_bindings(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"), PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-i",
+                    "-c",
+                    'fish_default_key_bindings; source "$argv[1]"; '
+                    'set -g omarchy_fish_autosuggest 0; emit fish_prompt; '
+                    'bind space 2>/dev/null || true',
+                    str(CONF_FILE),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("__omarchy_autosuggest_", res.stdout)
+
+    def test_boolean_short_i_and_negative_range_enum_choices(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            work_dir = tmp / "cwd"
+            work_dir.mkdir()
+            (work_dir / "local_decoy_file.txt").write_text("x", encoding="utf-8")
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                source "$argv[1]"
+                echo "=== REMINDER_I ==="
+                complete --do-complete "omarchy reminder -i "
+                echo "=== TONE ==="
+                complete --do-complete "omarchy audio mv7plus tone "
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                cwd=work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            rem_part, tone_part = res.stdout.split("=== TONE ===", 1)
+            self.assertNotIn("local_decoy_file.txt", rem_part)
+            for preset in ("dark", "natural", "bright"):
+                self.assertIn(preset, tone_part)
+
+    def test_failed_cache_recompile_does_not_source_stale_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            cache_dir = tmp / "cache"
+            omarchy_bin = write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(cache_dir),
+            )
+            first = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("theme\tTheme management", first.stdout)
+
+            # Simulate broken `omarchy commands --json` after an update + new binary on disk
+            omarchy_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            omarchy_bin.chmod(0o755)
+            fb_cmd = bin_dir / "omarchy-fallbackcmd"
+            fb_cmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fb_cmd.chmod(0o755)
+            future = time.time() + 20
+            os.utime(omarchy_bin, (future, future))
+            os.utime(bin_dir, (future, future))
+
+            second = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertNotIn("theme\tTheme management", second.stdout)
+            self.assertIn("fallbackcmd", second.stdout)
+
+    def test_preset_scope_preserved_across_vi_switch_and_live_opt_out_unwinds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(os.environ, HOME=str(tmp), XDG_CONFIG_HOME=str(tmp / "cfg"), PATH=f"{bin_dir}:{os.environ.get('PATH', '')}")
+            probe = """
+                fish_default_key_bindings
+                source "$argv[1]"
+                emit fish_prompt
+                printf 'USER_SPACE:%s\\n' "$(bind --user space 2>/dev/null)"
+                printf 'PRESET_SPACE:%s\\n' "$(bind --preset space 2>/dev/null)"
+                fish_vi_key_bindings >/dev/null
+                emit fish_prompt >/dev/null
+                printf 'VI_NORMAL_BS:%s\\n' "$(bind --preset -M default backspace 2>/dev/null)"
+                printf 'VI_USER_BS:%s\\n' "$(bind --user -M default backspace 2>/dev/null)"
+                printf 'VI_INSERT_SPACE:%s\\n' "$(bind -M insert --preset space 2>/dev/null)"
+                set -g omarchy_fish_autosuggest 0
+                printf 'AFTER_OPTOUT_SPACE:%s\\n' "$(bind -M insert --preset space 2>/dev/null)"
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-i", "-c", probe, str(CONF_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            clean_out = re.sub(r"\x1b\[[0-9; ]*[a-zA-Z]", "", res.stdout)
+            lines = {ln.split(":", 1)[0]: ln.split(":", 1)[1] for ln in clean_out.splitlines() if ":" in ln}
+            self.assertEqual(lines.get("USER_SPACE", "").strip(), "")
+            self.assertIn("__omarchy_autosuggest_pre_clear", lines.get("PRESET_SPACE", ""))
+            # Vi normal mode backspace must remain vi's backward-char with zero user override
+            self.assertEqual(lines.get("VI_USER_BS", "").strip(), "")
+            self.assertIn("backward-char", lines.get("VI_NORMAL_BS", ""))
+            self.assertNotIn("backward-delete-char", lines.get("VI_NORMAL_BS", ""))
+            self.assertNotIn("__omarchy_autosuggest_", lines.get("VI_NORMAL_BS", ""))
+            self.assertIn("__omarchy_autosuggest_pre_clear", lines.get("VI_INSERT_SPACE", ""))
+            # Setting omarchy_fish_autosuggest=0 live must unwind preset wrappers
+            self.assertNotIn("__omarchy_autosuggest_", lines.get("AFTER_OPTOUT_SPACE", ""))
+
+    def test_fallback_restores_args_metadata_files_and_disables_stale_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            cache_dir = tmp / "cache"
+            work_dir = tmp / "cwd"
+            work_dir.mkdir()
+            (work_dir / "example_payload.txt").write_text("hi", encoding="utf-8")
+            omarchy_bin = write_omarchy_fixture(bin_dir)
+
+            leaf = bin_dir / "omarchy-leaf"
+            leaf.write_text(
+                "#!/bin/sh\n# omarchy:args=alpha|beta | openfile <file>\nexit 0\n",
+                encoding="utf-8",
+            )
+            leaf.chmod(0o755)
+
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(cache_dir),
+            )
+            # In a single Fish session: first load valid compiled cache, then break compilation, bump mtime, and reload
+            script = """
+                source "$argv[1]"
+                functions -q __omarchy_sync_autosuggest; and echo "SYNC_BEFORE:yes"
+                printf '#!/bin/sh\\nexit 1\\n' > "$argv[2]"
+                chmod +x "$argv[2]"
+                touch -d '+30 seconds' "$argv[2]" "$argv[3]"
+                source "$argv[1]"
+                if functions -q __omarchy_sync_autosuggest
+                    echo "SYNC_AFTER:yes"
+                else
+                    echo "SYNC_AFTER:no"
+                end
+                echo "=== LEAF_ARGS ==="
+                complete --do-complete "omarchy leaf "
+                echo "=== LEAF_FILE ==="
+                complete --do-complete "omarchy leaf openfile "
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", script, str(COMPLETION_FILE), str(omarchy_bin), str(bin_dir)],
+                cwd=work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("SYNC_BEFORE:yes", res.stdout)
+            self.assertIn("SYNC_AFTER:no", res.stdout)
+            _, after_args = res.stdout.split("=== LEAF_ARGS ===", 1)
+            leaf_args_out, leaf_file_out = after_args.split("=== LEAF_FILE ===", 1)
+            for expected in ("alpha", "beta", "openfile"):
+                self.assertIn(expected, leaf_args_out)
+            self.assertNotIn("example_payload.txt", leaf_args_out)
+            self.assertIn("example_payload.txt", leaf_file_out)
+
+    def test_unbracketed_value_flag_index_and_mixed_theme_dir_completions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            work_dir = tmp / "cwd"
+            (work_dir / "mythemedir").mkdir(parents=True)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                source "$argv[1]"
+                echo "=== UNBRACKETED ==="
+                complete --do-complete "omarchy display mode --monitor eDP-1 "
+                echo "=== MIXED ==="
+                complete --do-complete "omarchy theme open "
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                cwd=work_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            _, rest = res.stdout.split("=== UNBRACKETED ===", 1)
+            unb_out, mix_out = rest.split("=== MIXED ===", 1)
+            self.assertIn("up", unb_out)
+            self.assertIn("down", unb_out)
+            self.assertIn("Tokyo Night", mix_out)
+            self.assertIn("mythemedir/", mix_out)
+
+    def test_symlinked_cache_file_is_not_sourced(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            isolated_bin = tmp / "bin"
+            isolated_bin.mkdir()
+            (isolated_bin / "fish").symlink_to(Path(FISH).resolve())
+            omarchy_bin = write_omarchy_fixture(isolated_bin)
+
+            cache_dir = tmp / "cache/omarchy"
+            cache_dir.mkdir(parents=True, mode=0o700)
+            resolved = omarchy_bin.resolve()
+            stamp = f"{resolved}:{int(resolved.stat().st_mtime)}:{int(isolated_bin.resolve().stat().st_mtime)}"
+            evil = tmp / "evil.fish"
+            evil.write_text(f"# omarchy-stamp: {stamp}\nset -g PWNED_FROM_SYMLINK 1\n", encoding="utf-8")
+            (cache_dir / "fish-completions-v1.fish").symlink_to(evil)
+
+            res = subprocess.run(
+                [
+                    str(isolated_bin / "fish"),
+                    "--no-config",
+                    "-c",
+                    'source "$argv[1]"; set -q PWNED_FROM_SYMLINK; and echo PWNED; or echo SAFE',
+                    str(COMPLETION_FILE),
+                ],
+                env={"PATH": str(isolated_bin), "HOME": str(tmp), "XDG_CACHE_HOME": str(tmp / "cache")},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "SAFE")
+
+    def test_no_em_dashes_in_omafish_files(self) -> None:
+        for path in (COMPLETION_FILE, CONF_FILE, README_FILE):
+            self.assertTrue(path.is_file(), f"Missing {path}")
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", text, f"Found em dash in {path}")
+
+
+if __name__ == "__main__":
+    unittest.main()

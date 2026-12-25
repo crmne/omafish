@@ -72,7 +72,7 @@ Where omafish goes beyond Omarchy:
   - A folder with no agents opens with `cx`.
 
   herdr can also restore its whole session after a restart by itself: install its agent integrations (`herdr integration install claude`, and so on) and keep `resume_agents_on_restore` on in its config. `hdp` is for opening a chosen set of projects, or a profile saved in tmux.
-- **`omarchy` tab completion** for subcommands and their arguments.
+- **`omarchy` completions and inline predictions:** full subcommand, alias, flag, and live value completion (themes, fonts, plugins, monitors, packages) with descriptions, plus live gray command-tree autosuggestions as you type (uses Python 3 to build the cached completion table, with a pure-Fish fallback; set `set -g omarchy_fish_autosuggest 0` to keep tab completions without keybinding sync).
 - **fish-native `cd`:** the zoxide fallback keeps fish's directory history, so `cd -`, `prevd`/`nextd`, `cdh`, and Alt+←/→ still work.
 - **Lazy `try`:** loads on first use, so it adds nothing to shell startup.
 - The media functions live on here after Omarchy moved them into `omarchy-transcode`, so they also work off Omarchy.
