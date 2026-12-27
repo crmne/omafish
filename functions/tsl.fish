@@ -5,7 +5,7 @@ function tsl --description 'create tmux swarm layout and run command in each pan
     end
 
     # Inside herdr, use the herdr version of this layout
-    if test -z "$TMUX"; and set -q HERDR_PANE_ID
+    if test -z "$TMUX"; and __omafish_herdr here >/dev/null
         hsl $argv
         return
     end

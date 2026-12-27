@@ -4,7 +4,7 @@ function hsl --description 'create herdr swarm layout and run command in each pa
         return 1
     end
 
-    if test -z "$HERDR_PANE_ID"
+    set -l here (__omafish_herdr here); or begin
         echo "You must start herdr to use hsl."
         return 1
     end
@@ -13,16 +13,16 @@ function hsl --description 'create herdr swarm layout and run command in each pa
     set cmd $argv[2]
     set current_dir "$PWD"
 
-    herdr tab rename "$HERDR_TAB_ID" (basename "$current_dir") >/dev/null
+    __omafish_herdr rename-tab $here[2] (basename "$current_dir")
 
     # Tile into a grid: ceil(sqrt(count)) columns, rows spread across them
     set cols (math "ceil(sqrt($count))")
 
     # Even columns come from splitting the rightmost one off at 1/(n-k+1) each time,
     # which keeps the list in left-to-right order
-    set columns "$HERDR_PANE_ID"
+    set columns $here[1]
     for k in (seq 1 (math $cols - 1))
-        set -a columns (__omafish_herdr_split $columns[-1] right (math -s4 "1 / ($cols - $k + 1)") "$current_dir")
+        set -a columns (__omafish_herdr split $columns[-1] right (math -s4 "1 / ($cols - $k + 1)") "$current_dir")
     end
 
     # Split each column into its share of rows, again evenly and top-to-bottom
@@ -34,12 +34,13 @@ function hsl --description 'create herdr swarm layout and run command in each pa
         set -a panes $col
         set last $col
         for j in (seq 1 (math $rows - 1))
-            set last (__omafish_herdr_split $last down (math -s4 "1 / ($rows - $j + 1)") "$current_dir")
+            set last (__omafish_herdr split $last down (math -s4 "1 / ($rows - $j + 1)") "$current_dir")
             set -a panes $last
         end
     end
 
     for pane in $panes
-        herdr pane run "$pane" "$cmd" >/dev/null
+        __omafish_herdr run $pane "$cmd"
     end
+    __omafish_herdr focus $here[1]
 end

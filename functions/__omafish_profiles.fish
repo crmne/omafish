@@ -216,23 +216,25 @@ end
 
 # One row per tab in the current herdr workspace
 function __omafish_profiles_herdr_windows
-    if test -z "$HERDR_WORKSPACE_ID"
+    set -l here (__omafish_herdr here); or begin
         echo "You must be inside herdr to save a profile." >&2
         return 1
     end
 
-    set -l panes (herdr pane list | jq -r --arg ws $HERDR_WORKSPACE_ID \
-        '.result.panes[] | select(.workspace_id == $ws) | [.tab_id, .pane_id, .cwd] | @tsv')
+    set -l panes (__omafish_herdr panes $here[3])
+    set -l tabs
+    for tab in (string split -f1 \t -- $panes)
+        contains -- $tab $tabs; or set -a tabs $tab
+    end
+
     set -l seen
-    for tab in (herdr tab list | jq -r --arg ws $HERDR_WORKSPACE_ID \
-            '.result.tabs | map(select(.workspace_id == $ws)) | sort_by(.number) | .[].tab_id')
+    for tab in $tabs
         set -l dir
         set -l agents
         for pane in (string match -- "$tab	*" $panes)
             set -l parts (string split \t -- $pane)
             test -n "$dir"; or set dir $parts[3]
-            set -l shell_pid (herdr pane process-info --pane $parts[2] | jq -r '.result.process_info.shell_pid')
-            set -a agents (__omafish_profiles_agents $shell_pid)
+            set -a agents (__omafish_profiles_agents $parts[2])
         end
         contains -- $dir $seen; and continue
         set -a seen $dir
@@ -303,39 +305,37 @@ function __omafish_profiles_herdr_open
         set -a cmds $argv[(math $i + 1)]
     end
 
-    # Start a headless server when none is running, so the workspace is ready on attach
-    if not herdr workspace list >/dev/null 2>&1
-        setsid -f herdr server >/dev/null 2>&1
-        for i in (seq 50)
-            herdr workspace list >/dev/null 2>&1; and break
-            sleep 0.1
-        end
+    set -l here (__omafish_herdr here)
+    __omafish_herdr start; or begin
+        echo "Herdr didn't start."
+        return 1
     end
 
     # Already open: just go there
-    set -l existing (herdr workspace list | jq -r --arg l $label '.result.workspaces[] | select(.label == $l) | .workspace_id' | head -1)
-    if test -n "$existing"; and test "$existing" != "$HERDR_WORKSPACE_ID"
-        herdr workspace focus $existing >/dev/null
-        test -n "$HERDR_PANE_ID"; or herdr
+    set -l existing (__omafish_herdr find-workspace $label)
+    if test -n "$existing"; and test "$existing" != "$here[3]"
+        __omafish_herdr show-workspace $existing
+        test -n "$here"; or __omafish_herdr attach
         return
     end
 
-    set -l workspace $HERDR_WORKSPACE_ID
-    set -l first 1
-    if test -n "$HERDR_PANE_ID"
+    set -l first $here
+    if test -n "$here"
         # Like hdlm: take over the current workspace and reuse this tab for the first project
-        herdr workspace rename $workspace $label >/dev/null
-        herdr pane run $HERDR_PANE_ID "cd "(string escape -- $dirs[1])"; and $cmds[1]" >/dev/null
+        __omafish_herdr rename-workspace $here[3] $label
     else
-        set -l created (herdr workspace create --cwd $dirs[1] --label $label --focus)
-        set workspace (echo $created | jq -r '.result.workspace.workspace_id')
-        herdr pane run (echo $created | jq -r '.result.root_pane.pane_id') $cmds[1] >/dev/null
+        set first (__omafish_herdr new-workspace $label $dirs[1])
     end
 
     for i in (seq 2 (count $dirs))
-        set -l pane (herdr tab create --workspace $workspace --cwd $dirs[$i] --no-focus | jq -r '.result.root_pane.pane_id')
-        herdr pane run $pane $cmds[$i] >/dev/null
+        set -l tab (__omafish_herdr new-tab $first[3] $dirs[$i])
+        # The command is `hdl` with its escaped agents
+        eval set -l ais (string replace -r '^hdl ' '' -- $cmds[$i])
+        __omafish_herdr_dev_layout $tab[1] $tab[2] $dirs[$i] $ais
     end
 
-    test -n "$HERDR_PANE_ID"; or herdr
+    __omafish_herdr focus $first[1]
+    __omafish_herdr run $first[1] "cd "(string escape -- $dirs[1])"; and $cmds[1]"
+
+    test -n "$here"; or __omafish_herdr attach
 end

@@ -5,7 +5,7 @@ function tdlm --description 'create one tdl tmux window per subdirectory'
     end
 
     # Inside herdr, use the herdr version of this layout
-    if test -z "$TMUX"; and set -q HERDR_PANE_ID
+    if test -z "$TMUX"; and __omafish_herdr here >/dev/null
         hdlm $argv
         return
     end

@@ -5,7 +5,7 @@ function tds --description 'create tmux dev square with editor, diff watch, term
     end
 
     # Inside herdr, use the herdr version of this layout
-    if test -z "$TMUX"; and set -q HERDR_PANE_ID
+    if test -z "$TMUX"; and __omafish_herdr here >/dev/null
         hds $argv
         return
     end
