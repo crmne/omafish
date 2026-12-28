@@ -15,7 +15,14 @@ if status is-interactive
         end
     end
 
+    function __omarchy_autosuggest_opted_out
+        set -q omarchy_fish_autosuggest; and test "$omarchy_fish_autosuggest" = 0
+    end
+
     function __omarchy_autosuggest_pre_insert
+        if __omarchy_autosuggest_opted_out
+            return
+        end
         if commandline --paging-mode; or commandline --search-mode; or commandline --search-field >/dev/null 2>&1
             return
         end
@@ -33,6 +40,9 @@ if status is-interactive
     end
 
     function __omarchy_autosuggest_pre_clear
+        if __omarchy_autosuggest_opted_out
+            return
+        end
         if commandline --paging-mode; or commandline --search-mode; or commandline --search-field >/dev/null 2>&1
             return
         end
@@ -42,6 +52,9 @@ if status is-interactive
     end
 
     function __omarchy_autosuggest_post_edit
+        if __omarchy_autosuggest_opted_out
+            return
+        end
         if commandline --paging-mode; or commandline --search-mode; or commandline --search-field >/dev/null 2>&1
             return
         end
@@ -65,21 +78,16 @@ if status is-interactive
         end
     end
 
-    function __omarchy_wrap_bind -a mode placement pre_hook post_hook key
+    function __omarchy_rewrite_scope_bind -a scope mode placement pre_hook post_hook key
         set -l lines
         set -l scope_args
+        if test "$scope" = --preset
+            set scope_args --preset
+        end
         if test -z "$key"
-            set lines (bind -M "$mode" --user '' 2>/dev/null)
-            if test (count $lines) -eq 0
-                set lines (bind -M "$mode" --preset '' 2>/dev/null)
-                set scope_args --preset
-            end
+            set lines (bind -M "$mode" "$scope" '' 2>/dev/null)
         else
-            set lines (bind -M "$mode" --user "$key" 2>/dev/null)
-            if test (count $lines) -eq 0
-                set lines (bind -M "$mode" --preset "$key" 2>/dev/null)
-                set scope_args --preset
-            end
+            set lines (bind -M "$mode" "$scope" "$key" 2>/dev/null)
         end
         if test (count $lines) -eq 0
             return
@@ -146,6 +154,25 @@ if status is-interactive
         end
     end
 
+    function __omarchy_wrap_bind -a mode placement pre_hook post_hook key
+        if test "$placement" = unwrap
+            __omarchy_rewrite_scope_bind --user "$mode" unwrap '' '' "$key"
+            __omarchy_rewrite_scope_bind --preset "$mode" unwrap '' '' "$key"
+            return
+        end
+        set -l user_lines
+        if test -z "$key"
+            set user_lines (bind -M "$mode" --user '' 2>/dev/null)
+        else
+            set user_lines (bind -M "$mode" --user "$key" 2>/dev/null)
+        end
+        if test (count $user_lines) -gt 0
+            __omarchy_rewrite_scope_bind --user "$mode" "$placement" "$pre_hook" "$post_hook" "$key"
+        else
+            __omarchy_rewrite_scope_bind --preset "$mode" "$placement" "$pre_hook" "$post_hook" "$key"
+        end
+    end
+
     function __omarchy_uninstall_autosuggest_bindings
         for mode in default insert
             __omarchy_wrap_bind "$mode" unwrap '' '' ''
@@ -161,7 +188,7 @@ if status is-interactive
     end
 
     function __omarchy_install_autosuggest_bindings
-        if set -q omarchy_fish_autosuggest; and test "$omarchy_fish_autosuggest" = 0
+        if __omarchy_autosuggest_opted_out
             return
         end
         if not command -q omarchy

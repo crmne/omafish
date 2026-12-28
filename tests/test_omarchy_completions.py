@@ -587,6 +587,55 @@ class OmarchyCompletionsTests(unittest.TestCase):
             # Setting omarchy_fish_autosuggest=0 live must unwind preset wrappers
             self.assertNotIn("__omarchy_autosuggest_", lines.get("AFTER_OPTOUT_SPACE", ""))
 
+    def test_live_opt_out_unwraps_shadowed_preset_and_guards_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                HOME=str(tmp),
+                XDG_CONFIG_HOME=str(tmp / "cfg"),
+                XDG_CACHE_HOME=str(tmp / "cache"),
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+            )
+            probe = """
+                fish_default_key_bindings
+                source "$argv[2]"
+                emit fish_prompt
+                # User overrides space in --user scope after preset was wrapped
+                bind space self-insert
+                # Live opt-out must unwrap --preset even while shadowed by --user
+                set -g omarchy_fish_autosuggest 0
+                printf 'USER_DURING:%s\\n' "$(bind --user space 2>/dev/null)"
+                printf 'PRESET_AFTER_OPTOUT:%s\\n' "$(bind --preset space 2>/dev/null)"
+                # Removing user override exposes preset
+                bind -e space
+                printf 'EXPOSED_SPACE:%s\\n' "$(bind space 2>/dev/null)"
+                # Direct hook invocation while opted out must not load completions
+                commandline -r 'omarchy theme '
+                __omarchy_autosuggest_pre_insert
+                __omarchy_autosuggest_post_edit
+                if functions -q __omarchy_sync_autosuggest
+                    echo 'HOOK_LOADED:yes'
+                else
+                    echo 'HOOK_LOADED:no'
+                end
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-i", "-c", probe, str(COMPLETION_FILE), str(CONF_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("bind space self-insert", res.stdout)
+            for tag in ("PRESET_AFTER_OPTOUT:", "EXPOSED_SPACE:"):
+                line = next(ln for ln in res.stdout.splitlines() if ln.startswith(tag))
+                self.assertNotIn("__omarchy_autosuggest_", line)
+            self.assertIn("HOOK_LOADED:no", res.stdout)
+
     def test_fallback_restores_args_metadata_files_and_disables_stale_sync(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
