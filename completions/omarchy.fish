@@ -1,7 +1,18 @@
 # Self-caching Fish completions and inline command-tree autosuggestions for `omarchy`.
-# Compiles `omarchy commands --json` and router group descriptions into a cached
-# single-dispatch Fish completion script under `$XDG_CACHE_HOME/omarchy/`,
-# refreshing automatically whenever the `omarchy` binary or its directory changes.
+# Compiles `omarchy commands --json` and router group descriptions into a passive
+# tab-delimited table under `$XDG_CACHE_HOME/omarchy/fish-completions-v2.tsv`,
+# refreshing automatically whenever `omarchy` or any sibling `omarchy*` command changes.
+
+if not set -q __omarchy_owned_completions
+    set -g __omarchy_owned_completions
+end
+set -g __omarchy_comp_results
+set -g __omarchy_flag_results
+set -g __omarchy_allow_files 0
+set -g __omarchy_static_active 0
+set -g __omarchy_static_ctx ''
+set -g __omarchy_cache_lines
+set -g __omarchy_known_nodes
 
 function __omarchy_compile_cache -a omarchy_bin resolved_omarchy cache_file stamp
     set -l py_compiler '
@@ -10,17 +21,12 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 
-SQ = chr(39)
-DQ = chr(34)
-BS = chr(92)
-TAB = chr(9)
-NL = chr(10)
-CR = chr(13)
-US = chr(31)
-RS = chr(30)
+US = "\x1f"
 
 KNOWN_VALUE_FLAGS = {
     "--action": "none",
@@ -70,6 +76,15 @@ AGENT_HARNESS_CHOICES = [
     "omp", "opencode", "openclaw", "openrouter", "ori", "pi", "qwen",
     "synthetic", "zai",
 ]
+
+
+def clean_field(text):
+    return (
+        text.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("\t", " ")
+        .replace(US, " ")
+    )
 
 
 def load_group_descriptions(router_path):
@@ -364,22 +379,7 @@ def parse_args_into_tree(base_route, args_str, nodes):
         parse_single_command_tokens(base_route, tokens, node)
 
 
-def fish_sq(text, keep_tab=False):
-    clean = text.replace(NL, " ").replace(CR, " ")
-    if not keep_tab:
-        clean = clean.replace(TAB, " ")
-    return SQ + clean.replace(BS, BS + BS).replace(SQ, BS + SQ) + SQ
-
-
-def fish_comp_item(candidate, desc=""):
-    cand_clean = candidate.replace(NL, " ").replace(CR, " ").replace(TAB, " ")
-    desc_clean = desc.replace(NL, " ").replace(CR, " ").replace(TAB, " ")
-    if desc_clean:
-        return fish_sq(cand_clean + TAB + desc_clean, keep_tab=True)
-    return fish_sq(cand_clean)
-
-
-def build_fish_script(cmds, group_descs, stamp):
+def build_tsv_payload(cmds, group_descs, stamp):
     nodes = collections.defaultdict(NodeSpec)
     nodes[""].add_flag("-h", "Show help")
     nodes[""].add_flag("--help", "Show help")
@@ -428,399 +428,92 @@ def build_fish_script(cmds, group_descs, stamp):
                     nodes[parent].add_subcommand(word, f"{child_path.title()} commands")
             parse_args_into_tree(" ".join(words), args_str, nodes)
 
-    jq_plugins = ".[] | " + DQ + BS + "(.id)" + BS + "t" + BS + "(.name)" + DQ
-    jq_monitors = ".[] | " + DQ + BS + "(.name)" + BS + "t" + BS + "(.description)" + DQ
-    awk_langs = "NF>=2 {print $2 " + DQ + BS + "t" + DQ + " $1}"
-
-    lines = [
-        f"# omarchy-stamp: {stamp}",
-        "set -g __omarchy_comp_results",
-        "set -g __omarchy_flag_results",
-        "set -g __omarchy_allow_files 0",
-        "set -g __omarchy_static_active 0",
-        f"set -g __omarchy_static_ctx {SQ}{SQ}",
-        "",
-        "function __omarchy_complete_themes",
-        "    omarchy theme list 2>/dev/null",
-        "end",
-        "function __omarchy_complete_fonts",
-        "    omarchy font list 2>/dev/null",
-        "end",
-        "function __omarchy_complete_icons",
-        "    omarchy icons list 2>/dev/null",
-        "end",
-        "function __omarchy_complete_kernels",
-        "    omarchy kernel list 2>/dev/null",
-        "end",
-        "function __omarchy_complete_plugins",
-        "    if command -q jq",
-        f"        omarchy plugin list --json 2>/dev/null | jq -r {fish_sq(jq_plugins)} 2>/dev/null",
-        "    else",
-        "        omarchy plugin list 2>/dev/null",
-        "    end",
-        "end",
-        "function __omarchy_complete_languages",
-        f"    omarchy language list 2>/dev/null | awk -F{fish_sq(BS + chr(116))} {fish_sq(awk_langs)}",
-        "end",
-        "function __omarchy_complete_monitors",
-        "    if command -q hyprctl; and command -q jq",
-        f"        hyprctl monitors -j 2>/dev/null | jq -r {fish_sq(jq_monitors)} 2>/dev/null",
-        "    end",
-        "end",
-        "function __omarchy_complete_hook_types",
-        f"    printf {fish_sq(chr(37) + chr(115) + BS + chr(116) + chr(37) + chr(115) + BS + chr(110))} "
-        + " ".join([
-            "battery-low", fish_sq("Low battery event"),
-            "font-set", fish_sq("After font change"),
-            "post-boot", fish_sq("After desktop startup"),
-            "post-update", fish_sq("After omarchy update"),
-            "pre-refresh-pacman", fish_sq("Before pacman refresh transaction"),
-            "theme-set", fish_sq("After theme change"),
-        ]),
-        "    for d in ~/.config/omarchy/hooks/*.d",
-        "        if test -d \"$d\"",
-        f"            string replace -r {fish_sq(BS + chr(46) + chr(100) + chr(36))} {SQ}{SQ} -- (path basename \"$d\")",
-        "        end",
-        "    end",
-        "end",
-        "function __omarchy_complete_refresh_configs",
-        "    set -l cfg_root /usr/share/omarchy/config",
-        "    if set -q OMARCHY_PATH; and test -d \"$OMARCHY_PATH/config\"",
-        "        set cfg_root \"$OMARCHY_PATH/config\"",
-        "    end",
-        "    if test -d \"$cfg_root\"",
-        f"        find \"$cfg_root\" -mindepth 1 -type f -printf {fish_sq(chr(37) + chr(80) + BS + chr(110))} 2>/dev/null | sort",
-        "    end",
-        "end",
-        "function __omarchy_complete_repo_pkgs",
-        "    pacman -Slq 2>/dev/null",
-        "end",
-        "function __omarchy_complete_installed_pkgs",
-        "    pacman -Qq 2>/dev/null",
-        "end",
-        "function __omarchy_run_provider -a provider mode",
-        "    switch \"$provider\"",
-        "        case themes",
-        "            set -a __omarchy_comp_results (__omarchy_complete_themes)",
-        "        case themes_or_dirs",
-        "            set -a __omarchy_comp_results (__omarchy_complete_themes)",
-        "            set -g __omarchy_allow_files 1",
-        "        case fonts",
-        "            set -a __omarchy_comp_results (__omarchy_complete_fonts)",
-        "        case icons",
-        "            set -a __omarchy_comp_results (__omarchy_complete_icons)",
-        "        case kernels",
-        "            set -a __omarchy_comp_results (__omarchy_complete_kernels)",
-        "        case plugins",
-        "            set -a __omarchy_comp_results (__omarchy_complete_plugins)",
-        "        case languages",
-        "            set -a __omarchy_comp_results (__omarchy_complete_languages)",
-        "        case monitors",
-        "            set -a __omarchy_comp_results (__omarchy_complete_monitors)",
-        "        case hook_types",
-        "            set -a __omarchy_comp_results (__omarchy_complete_hook_types)",
-        "        case refresh_configs",
-        "            set -a __omarchy_comp_results (__omarchy_complete_refresh_configs)",
-        "        case repo_pkgs",
-        "            if test \"$mode\" != autosuggest",
-        "                set -a __omarchy_comp_results (__omarchy_complete_repo_pkgs)",
-        "            end",
-        "        case installed_pkgs",
-        "            set -a __omarchy_comp_results (__omarchy_complete_installed_pkgs)",
-        "        case agents",
-        "            set -a __omarchy_comp_results " + " ".join(fish_sq(a) for a in AGENT_HARNESS_CHOICES),
-        "        case dirs files",
-        "            set -g __omarchy_allow_files 1",
-        "    end",
-        "end",
-        "function __omarchy_flag_takes_value -a flag first_word",
-        "    if test \"$flag\" = -i",
-        "        test \"$first_word\" = notification -o \"$first_word\" = osd",
-        "        return $status",
-        "    end",
-        "    switch \"$flag\"",
-        "        case " + " ".join(fish_sq(k) for k in sorted(KNOWN_VALUE_FLAGS) if k != "-i"),
-        "            return 0",
-        f"        case {fish_sq(chr(42))}",
-        "            return 1",
-        "    end",
-        "end",
-        "function __omarchy_complete_flag_value -a flag mode",
-        "    switch \"$flag\"",
-    ]
-
-    for flag, spec in sorted(KNOWN_VALUE_FLAGS.items()):
-        if spec == "none":
-            continue
-        lines.append(f"        case {fish_sq(flag)}")
-        if spec.startswith("choices:"):
-            vals = spec.split(":", 1)[1].split("|")
-            lines.append("            set -a __omarchy_comp_results " + " ".join(fish_sq(v) for v in vals))
-        else:
-            lines.append(f"            __omarchy_run_provider {fish_sq(spec)} \"$mode\"")
-
-    lines += [
-        "    end",
-        "end",
-        "function __omarchy_is_known_node -a route",
-        "    switch \"$route\"",
-    ]
-
-    non_empty_nodes = sorted(k for k in nodes if k)
-    for idx in range(0, len(non_empty_nodes), 12):
-        chunk = non_empty_nodes[idx : idx + 12]
-        lines.append("        case " + " ".join(fish_sq(k) for k in chunk))
-        lines.append("            return 0")
-
-    lines += [
-        f"        case {fish_sq(chr(42))}",
-        "            return 1",
-        "    end",
-        "end",
-        "function __omarchy_emit_subcommands -a route",
-        "    switch \"$route\"",
-    ]
+    clean_stamp = clean_field(stamp)
+    non_empty_nodes = [clean_field(k) for k in sorted(nodes) if k]
+    rows = [f"STAMP\t{clean_stamp}"]
+    if non_empty_nodes:
+        rows.append("NODES\t" + "\t".join(non_empty_nodes))
+    else:
+        rows.append("NODES")
 
     for route in sorted(nodes):
-        subs = nodes[route].subcommands
-        if not subs:
-            continue
-        lines.append(f"        case {fish_sq(route)}")
-        items = [fish_comp_item(w, desc) for w, desc in sorted(subs.items())]
-        lines.append("            set -a __omarchy_comp_results " + " ".join(items))
-
-    lines += [
-        "    end",
-        "end",
-        "function __omarchy_emit_flags -a route",
-        "    switch \"$route\"",
-    ]
-
-    for route in sorted(nodes):
-        fl = nodes[route].flags
-        if not fl:
-            continue
-        lines.append(f"        case {fish_sq(route)}")
-        items = [fish_comp_item(f, desc) for f, desc in sorted(fl.items())]
-        lines.append("            set -a __omarchy_flag_results " + " ".join(items))
-
-    lines += [
-        "    end",
-        "end",
-        "function __omarchy_emit_positional -a route idx mode",
-        "    switch \"$route\"",
-    ]
-
-    for route in sorted(nodes):
+        r_clean = clean_field(route)
         spec = nodes[route]
-        if not spec.positional:
-            continue
-        lines.append(f"        case {fish_sq(route)}")
+        if spec.subcommands:
+            items = []
+            for w, desc in sorted(spec.subcommands.items()):
+                wc = clean_field(w)
+                dc = clean_field(desc)
+                items.append(f"{wc}{US}{dc}" if dc else wc)
+            rows.append(f"SUB\t{r_clean}\t" + "\t".join(items))
+        if spec.flags:
+            fl_items = []
+            for f, desc in sorted(spec.flags.items()):
+                fc = clean_field(f)
+                dc = clean_field(desc)
+                fl_items.append(f"{fc}{US}{dc}" if dc else fc)
+            rows.append(f"FLG\t{r_clean}\t" + "\t".join(fl_items))
         if spec.variadic_from is not None:
-            lines.append(f"            if test $idx -ge {spec.variadic_from}")
-            lines.append(f"                set idx {spec.variadic_from}")
-            lines.append("            end")
-        lines.append("            switch $idx")
+            rows.append(f"VAR\t{r_clean}\t{spec.variadic_from}")
         for pos_idx in sorted(spec.positional):
             choices, providers, allow_files = spec.positional[pos_idx]
             if not choices and not providers and not allow_files:
                 continue
-            lines.append(f"                case {pos_idx}")
-            if choices:
-                lines.append("                    set -a __omarchy_comp_results " + " ".join(fish_sq(c) for c in choices))
-            for prov in sorted(providers):
-                lines.append(f"                    __omarchy_run_provider {fish_sq(prov)} \"$mode\"")
-            if allow_files:
-                lines.append("                    set -g __omarchy_allow_files 1")
-        lines.append("            end")
+            prov_csv = ",".join(clean_field(p) for p in sorted(providers))
+            allow_str = "1" if allow_files else "0"
+            choice_cols = "\t".join(clean_field(c) for c in choices)
+            if choice_cols:
+                rows.append(f"POS\t{r_clean}:{pos_idx}\t{allow_str}\t{prov_csv}\t{choice_cols}")
+            else:
+                rows.append(f"POS\t{r_clean}:{pos_idx}\t{allow_str}\t{prov_csv}")
 
-    eq_re = "^(--[a-zA-Z0-9_-]+)="
-    eq_rep_re = "^(--[a-zA-Z0-9_-]+=).*$"
-    prep_fn_sq = fish_sq("__omarchy_prepare_completions")
-    comp_var_sq = fish_sq("$__omarchy_comp_results")
-    allow_files_cond_sq = fish_sq("test \"$__omarchy_allow_files\" = 1")
-    short_flag_re_sq = fish_sq("^-[a-zA-Z0-9]$")
+    rows.append(f"END\t{clean_stamp}")
+    return ("\n".join(rows) + "\n").encode("utf-8")
 
-    lines += [
-        "    end",
-        "end",
-        "function __omarchy_resolve_context -a mode",
-        "    set -g __omarchy_comp_results",
-        "    set -g __omarchy_flag_results",
-        "    set -g __omarchy_allow_files 0",
-        "    set -l tokens (commandline -opc)",
-        "    set -l cur (commandline -ct)",
-        "    set -e tokens[1]",
-        "    set -l words",
-        f"    set -l prev_flag {SQ}{SQ}",
-        "    set -l skip_next 0",
-        "    set -l seen_double_dash 0",
-        "    for tok in $tokens",
-        "        if test $seen_double_dash -eq 1",
-        "            set -a words \"$tok\"",
-        f"            set prev_flag {SQ}{SQ}",
-        "            continue",
-        "        end",
-        f"        if test \"$tok\" = {fish_sq(chr(45) + chr(45))}",
-        "            set seen_double_dash 1",
-        f"            set prev_flag {SQ}{SQ}",
-        "            continue",
-        "        end",
-        "        if test $skip_next -eq 1",
-        "            set skip_next 0",
-        f"            set prev_flag {SQ}{SQ}",
-        "            continue",
-        "        end",
-        f"        if string match -q -- {fish_sq(chr(45) + chr(42))} \"$tok\"",
-        f"            if string match -q -- {fish_sq(chr(42) + chr(61) + chr(42))} \"$tok\"",
-        f"                set prev_flag {SQ}{SQ}",
-        "            else if __omarchy_flag_takes_value \"$tok\" \"$words[1]\"",
-        "                set skip_next 1",
-        "                set prev_flag \"$tok\"",
-        "            else",
-        f"                set prev_flag {SQ}{SQ}",
-        "            end",
-        "        else",
-        "            set -a words \"$tok\"",
-        f"            set prev_flag {SQ}{SQ}",
-        "        end",
-        "    end",
-        "    if test -n \"$prev_flag\"",
-        "        __omarchy_complete_flag_value \"$prev_flag\" \"$mode\"",
-        "        return 0",
-        "    end",
-        f"    set -l matched_route {SQ}{SQ}",
-        "    set -l arg_idx 0",
-        "    set -l nwords (count $words)",
-        "    if test $nwords -gt 0",
-        "        for len in (seq $nwords -1 1)",
-        f"            set -l candidate (string join {fish_sq(chr(32))} $words[1..$len])",
-        "            if __omarchy_is_known_node \"$candidate\"",
-        "                set matched_route \"$candidate\"",
-        "                set arg_idx (math $nwords - $len)",
-        "                break",
-        "            end",
-        "        end",
-        "        if test -z \"$matched_route\"",
-        "            return 0",
-        "        end",
-        "    end",
-        f"    if string match -qr -- {fish_sq(eq_re)} \"$cur\"",
-        f"        set -l eq_parts (string split -m 1 {fish_sq(chr(61))} -- \"$cur\")",
-        "        set -l f_name \"$eq_parts[1]\"",
-        "        __omarchy_complete_flag_value \"$f_name\" \"$mode\"",
-        "        if test (count $__omarchy_comp_results) -gt 0",
-        "            set -l prefixed",
-        "            for item in $__omarchy_comp_results",
-        "                set -a prefixed \"$f_name=$item\"",
-        "            end",
-        "            set -g __omarchy_comp_results $prefixed",
-        "        end",
-        "        return 0",
-        "    end",
-        "    __omarchy_emit_flags \"$matched_route\"",
-        "    if test $arg_idx -eq 0",
-        "        __omarchy_emit_subcommands \"$matched_route\"",
-        "    end",
-        "    __omarchy_emit_positional \"$matched_route\" $arg_idx \"$mode\"",
-        "    return 0",
-        "end",
-        "function __omarchy_clear_static",
-        "    set -g __omarchy_static_active 0",
-        f"    set -g __omarchy_static_ctx {SQ}{SQ}",
-        "    complete -c omarchy -e",
-        f"    complete -c omarchy -n {allow_files_cond_sq} -F",
-        f"    complete -c omarchy -n {prep_fn_sq} -f -a {comp_var_sq}",
-        "end",
-        "function __omarchy_prepare_completions",
-        "    if test \"$__omarchy_static_active\" = 1",
-        "        __omarchy_clear_static",
-        "    end",
-        "    __omarchy_resolve_context tab",
-        "    set -l cur (commandline -ct)",
-        f"    if string match -q -- {fish_sq(chr(45) + chr(42))} \"$cur\"; and not string match -q -- {fish_sq(chr(45) + chr(45) + chr(42) + chr(61) + chr(42))} \"$cur\"",
-        "        set -g __omarchy_comp_results $__omarchy_flag_results",
-        "        return 0",
-        "    end",
-        "    if test (count $__omarchy_comp_results) -eq 0 -a $__omarchy_allow_files -eq 1",
-        "        return 1",
-        "    end",
-        "    return 0",
-        "end",
-        "function __omarchy_sync_autosuggest",
-        "    set -l tokens (commandline -opc)",
-        "    if test (count $tokens) -eq 0; or test \"$tokens[1]\" != omarchy",
-        "        if test \"$__omarchy_static_active\" = 1",
-        "            __omarchy_clear_static",
-        "        end",
-        "        return",
-        "    end",
-        "    set -l cur (commandline -ct)",
-        f"    set -l eq_prefix {SQ}{SQ}",
-        f"    if string match -qr -- {fish_sq(eq_re)} \"$cur\"",
-        f"        set eq_prefix (string replace -r {fish_sq(eq_rep_re)} {fish_sq(chr(36) + chr(49))} -- \"$cur\")",
-        "    end",
-        f"    set -l ctx_key (string join {BS}x1f -- $tokens)\"{BS}x1e$eq_prefix\"",
-        "    if test \"$__omarchy_static_active\" = 1 -a \"$ctx_key\" = \"$__omarchy_static_ctx\"",
-        "        return",
-        "    end",
-        "    __omarchy_clear_static",
-        "    __omarchy_resolve_context autosuggest",
-        "    set -g __omarchy_static_active 1",
-        "    set -g __omarchy_static_ctx \"$ctx_key\"",
-        "    if test (count $__omarchy_comp_results) -gt 0",
-        "        set -l formatted",
-        "        for item in $__omarchy_comp_results",
-        f"            set -l parts (string split -m 1 {BS}t -- \"$item\")",
-        "            set -l c (string escape -- \"$parts[1]\")",
-        "            if set -q parts[2]; and test -n \"$parts[2]\"",
-        "                set -l d (string escape -- \"$parts[2]\")",
-        f"                set -a formatted \"$c{BS}{BS}t$d\"",
-        "            else",
-        "                set -a formatted \"$c\"",
-        "            end",
-        "        end",
-        f"        set -l arg_str (string join {fish_sq(chr(32))} -- $formatted)",
-        "        if test $__omarchy_allow_files -eq 1",
-        "            complete -c omarchy -F -a \"$arg_str\"",
-        "        else",
-        "            complete -c omarchy -f -a \"$arg_str\"",
-        "        end",
-        "    else if test $__omarchy_allow_files -eq 1",
-        "        complete -c omarchy -F",
-        "    else",
-        "        complete -c omarchy -f",
-        "    end",
-        "    for fitem in $__omarchy_flag_results",
-        f"        set -l fparts (string split -m 1 {BS}t -- \"$fitem\")",
-        "        set -l fname \"$fparts[1]\"",
-        f"        set -l fdesc {SQ}{SQ}",
-        "        if set -q fparts[2]",
-        "            set fdesc \"$fparts[2]\"",
-        "        end",
-        f"        if string match -q -- {fish_sq(chr(45) + chr(45) + chr(42))} \"$fname\"",
-        "            set -l lname (string sub -s 3 -- \"$fname\")",
-        "            if test -n \"$lname\"",
-        "                if test -n \"$fdesc\"",
-        "                    complete -c omarchy -f -l \"$lname\" -d \"$fdesc\"",
-        "                else",
-        "                    complete -c omarchy -f -l \"$lname\"",
-        "                end",
-        "            end",
-        f"        else if string match -qr -- {short_flag_re_sq} \"$fname\"",
-        "            set -l sname (string sub -s 2 -- \"$fname\")",
-        "            if test -n \"$fdesc\"",
-        "                complete -c omarchy -f -s \"$sname\" -d \"$fdesc\"",
-        "            else",
-        "                complete -c omarchy -f -s \"$sname\"",
-        "            end",
-        "        end",
-        "    end",
-        "end",
-        "__omarchy_clear_static",
-        "",
-    ]
-    return NL.join(lines)
+
+def ensure_trusted_cache_dir(cache_path):
+    uid = os.geteuid()
+    cache_dir = cache_path.parent
+    cache_base = cache_dir.parent
+
+    if cache_path.is_symlink():
+        raise PermissionError("Refusing symlinked cache file")
+    if cache_path.exists():
+        cst = os.lstat(cache_path)
+        if not stat.S_ISREG(cst.st_mode) or cst.st_uid != uid:
+            raise PermissionError("Refusing non-regular or foreign cache file")
+
+    for target in (cache_base, cache_dir):
+        if target.exists() or target.is_symlink():
+            st = os.lstat(target)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError(f"Refusing non-directory cache path: {target}")
+            if st.st_uid != uid or (st.st_mode & 0o022) != 0:
+                raise PermissionError(f"Refusing untrusted cache directory: {target}")
+
+    probe = cache_base
+    while not probe.exists() and not probe.is_symlink() and probe != probe.parent:
+        probe = probe.parent
+    if probe.is_symlink():
+        # System root symlinks such as /var -> private/var on macOS resolve to root-owned dirs
+        pst = os.lstat(probe)
+        if pst.st_uid not in (uid, 0):
+            raise PermissionError(f"Refusing foreign symlink ancestor: {probe}")
+    resolved_anc = probe.resolve()
+    for anc in (resolved_anc, *resolved_anc.parents):
+        ast = os.stat(anc)
+        if ast.st_uid not in (uid, 0):
+            raise PermissionError(f"Refusing foreign ancestor directory: {anc}")
+        if (ast.st_mode & 0o022) != 0 and (ast.st_mode & stat.S_ISVTX) == 0:
+            raise PermissionError(f"Refusing writable non-sticky ancestor: {anc}")
+
+    for target in (cache_base, cache_dir):
+        if not target.exists():
+            os.mkdir(target, 0o700)
+        tst = os.lstat(target)
+        if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode) or tst.st_uid != uid or (tst.st_mode & 0o022) != 0:
+            raise PermissionError(f"Cache directory failed post-mkdir validation: {target}")
+    return cache_dir
 
 
 def main():
@@ -829,26 +522,21 @@ def main():
     cache_path = Path(sys.argv[3])
     stamp = sys.argv[4]
 
+    cache_dir = ensure_trusted_cache_dir(cache_path)
     group_descs = load_group_descriptions(router_path)
     cmds = load_omarchy_commands(omarchy_bin)
-    script = build_fish_script(cmds, group_descs, stamp)
+    payload = build_tsv_payload(cmds, group_descs, stamp)
 
-    cache_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".fish-completions-v2.")
     try:
-        os.chmod(cache_path.parent, 0o700)
-    except OSError:
-        pass
-    tmp = cache_path.with_suffix(f".tmp.{os.getpid()}")
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, script.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, cache_path)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_name, cache_path)
     except Exception:
         try:
-            tmp.unlink(missing_ok=True)
+            os.unlink(tmp_name)
         except OSError:
             pass
         raise
@@ -858,6 +546,441 @@ if __name__ == "__main__":
     main()
 '
     printf '%s\n' "$py_compiler" | python3 - "$omarchy_bin" "$resolved_omarchy" "$cache_file" "$stamp" 2>/dev/null
+end
+
+function __omarchy_run_bounded -a mode
+    if test "$mode" = autosuggest; and command -q timeout
+        command timeout 0.2s $argv[2..-1]
+    else
+        $argv[2..-1]
+    end
+end
+
+function __omarchy_complete_themes -a mode
+    __omarchy_run_bounded "$mode" omarchy theme list 2>/dev/null
+end
+
+function __omarchy_complete_fonts -a mode
+    __omarchy_run_bounded "$mode" omarchy font list 2>/dev/null
+end
+
+function __omarchy_complete_icons -a mode
+    __omarchy_run_bounded "$mode" omarchy icons list 2>/dev/null
+end
+
+function __omarchy_complete_kernels -a mode
+    __omarchy_run_bounded "$mode" omarchy kernel list 2>/dev/null
+end
+
+function __omarchy_complete_plugins -a mode
+    if command -q jq
+        __omarchy_run_bounded "$mode" omarchy plugin list --json 2>/dev/null | jq -r '.[] | "\(.id)\t\(.name)"' 2>/dev/null
+    else
+        __omarchy_run_bounded "$mode" omarchy plugin list 2>/dev/null
+    end
+end
+
+function __omarchy_complete_languages -a mode
+    __omarchy_run_bounded "$mode" omarchy language list 2>/dev/null | awk -F'\t' 'NF>=2 {print $2 "\t" $1}'
+end
+
+function __omarchy_complete_monitors -a mode
+    if command -q hyprctl; and command -q jq
+        __omarchy_run_bounded "$mode" hyprctl monitors -j 2>/dev/null | jq -r '.[] | "\(.name)\t\(.description)"' 2>/dev/null
+    end
+end
+
+function __omarchy_complete_hook_types
+    printf '%s\t%s\n' \
+        battery-low 'Low battery event' \
+        font-set 'After font change' \
+        post-boot 'After desktop startup' \
+        post-update 'After omarchy update' \
+        pre-refresh-pacman 'Before pacman refresh transaction' \
+        theme-set 'After theme change'
+    for d in ~/.config/omarchy/hooks/*.d
+        if test -d "$d"
+            string replace -r '\.d$' '' -- (path basename "$d")
+        end
+    end
+end
+
+function __omarchy_complete_refresh_configs
+    set -l cfg_root /usr/share/omarchy/config
+    if set -q OMARCHY_PATH; and test -d "$OMARCHY_PATH/config"
+        set cfg_root "$OMARCHY_PATH/config"
+    end
+    if test -d "$cfg_root"
+        find "$cfg_root" -mindepth 1 -type f -printf '%P\n' 2>/dev/null | sort
+    end
+end
+
+function __omarchy_complete_repo_pkgs -a mode
+    __omarchy_run_bounded "$mode" pacman -Slq 2>/dev/null
+end
+
+function __omarchy_complete_installed_pkgs -a mode
+    __omarchy_run_bounded "$mode" pacman -Qq 2>/dev/null
+end
+
+function __omarchy_run_provider -a provider mode
+    switch "$provider"
+        case themes
+            set -a __omarchy_comp_results (__omarchy_complete_themes "$mode")
+        case themes_or_dirs
+            set -a __omarchy_comp_results (__omarchy_complete_themes "$mode")
+            set -g __omarchy_allow_files 1
+        case fonts
+            set -a __omarchy_comp_results (__omarchy_complete_fonts "$mode")
+        case icons
+            set -a __omarchy_comp_results (__omarchy_complete_icons "$mode")
+        case kernels
+            set -a __omarchy_comp_results (__omarchy_complete_kernels "$mode")
+        case plugins
+            set -a __omarchy_comp_results (__omarchy_complete_plugins "$mode")
+        case languages
+            set -a __omarchy_comp_results (__omarchy_complete_languages "$mode")
+        case monitors
+            set -a __omarchy_comp_results (__omarchy_complete_monitors "$mode")
+        case hook_types
+            set -a __omarchy_comp_results (__omarchy_complete_hook_types)
+        case refresh_configs
+            set -a __omarchy_comp_results (__omarchy_complete_refresh_configs)
+        case repo_pkgs
+            if test "$mode" != autosuggest
+                set -a __omarchy_comp_results (__omarchy_complete_repo_pkgs "$mode")
+            end
+        case installed_pkgs
+            set -a __omarchy_comp_results (__omarchy_complete_installed_pkgs "$mode")
+        case agents
+            set -a __omarchy_comp_results \
+                agy amp claude codex copilot crush cursor cursor-agent deepseek devin \
+                dsh fireworks freebuff grok hermes kilo kimi local mcode minimax \
+                muse omp opencode openclaw openrouter ori pi qwen synthetic zai
+        case dirs files
+            set -g __omarchy_allow_files 1
+    end
+end
+
+function __omarchy_flag_takes_value -a flag first_word
+    if test "$flag" = -i
+        test "$first_word" = notification -o "$first_word" = osd
+        return $status
+    end
+    switch "$flag"
+        case --action --after --agent --app-id --app-name --channel --codepoint --config \
+            --dir --directory --dns --except --exec --font --gateway --image --initramfs \
+            --keys --language --local-model --monitor --out --prefer --prompt --prompt-file \
+            --provider --reauth --session --set --size --theme --timeout -g -n -r -t -u
+            return 0
+        case '*'
+            return 1
+    end
+end
+
+function __omarchy_complete_flag_value -a flag mode
+    switch "$flag"
+        case --agent --except
+            __omarchy_run_provider agents "$mode"
+        case --channel
+            set -a __omarchy_comp_results stable rc edge dev
+        case --config --font --image --initramfs --out --prompt-file
+            __omarchy_run_provider files "$mode"
+        case --dir --directory
+            __omarchy_run_provider dirs "$mode"
+        case --language
+            __omarchy_run_provider languages "$mode"
+        case --monitor
+            __omarchy_run_provider monitors "$mode"
+        case --prefer
+            __omarchy_run_provider kernels "$mode"
+        case --provider
+            set -a __omarchy_comp_results fireworks openrouter deepseek minimax synthetic zai
+        case --theme
+            __omarchy_run_provider themes "$mode"
+        case -u
+            set -a __omarchy_comp_results low normal critical
+    end
+end
+
+function __omarchy_is_known_node -a route
+    contains -- "$route" $__omarchy_known_nodes
+end
+
+function __omarchy_escape_glob -a text
+    if test -z "$text"
+        return
+    end
+    set -l esc (string replace -a '\\' '\\\\' -- "$text")
+    set esc (string replace -a '*' '\*' -- "$esc")
+    string replace -a '?' '\?' -- "$esc"
+end
+
+function __omarchy_emit_subcommands -a route
+    set -l esc ''
+    if test -n "$route"
+        set esc (__omarchy_escape_glob "$route")
+    end
+    set -l hit (string match -- "SUB	$esc	*" $__omarchy_cache_lines)
+    if test (count $hit) -gt 0
+        set -l cols (string split \t -- "$hit[1]")
+        if test (count $cols) -ge 3
+            set -a __omarchy_comp_results (string replace \x1f \t -- $cols[3..-1])
+        end
+    end
+end
+
+function __omarchy_emit_flags -a route
+    set -l esc ''
+    if test -n "$route"
+        set esc (__omarchy_escape_glob "$route")
+    end
+    set -l hit (string match -- "FLG	$esc	*" $__omarchy_cache_lines)
+    if test (count $hit) -gt 0
+        set -l cols (string split \t -- "$hit[1]")
+        if test (count $cols) -ge 3
+            set -a __omarchy_flag_results (string replace \x1f \t -- $cols[3..-1])
+        end
+    end
+end
+
+function __omarchy_emit_positional -a route idx mode
+    set -l esc ''
+    if test -n "$route"
+        set esc (__omarchy_escape_glob "$route")
+    end
+    set -l vhit (string match -- "VAR	$esc	*" $__omarchy_cache_lines)
+    if test (count $vhit) -gt 0
+        set -l vcols (string split \t -- "$vhit[1]")
+        if test (count $vcols) -ge 3; and test $idx -ge $vcols[3]
+            set idx $vcols[3]
+        end
+    end
+    set -l phit (string match -- "POS	$esc:$idx	*" $__omarchy_cache_lines)
+    if test (count $phit) -eq 0
+        return
+    end
+    set -l pcols (string split \t -- "$phit[1]")
+    if test (count $pcols) -ge 5
+        set -a __omarchy_comp_results $pcols[5..-1]
+    end
+    if test (count $pcols) -ge 4; and test -n "$pcols[4]"
+        for prov in (string split ',' -- "$pcols[4]")
+            __omarchy_run_provider "$prov" "$mode"
+        end
+    end
+    if test (count $pcols) -ge 3; and test "$pcols[3]" = 1
+        set -g __omarchy_allow_files 1
+    end
+end
+
+function __omarchy_resolve_context -a mode
+    set -g __omarchy_comp_results
+    set -g __omarchy_flag_results
+    set -g __omarchy_allow_files 0
+    set -l tokens (commandline -opc)
+    set -l cur (commandline -ct)
+    set -e tokens[1]
+    set -l words
+    set -l prev_flag ''
+    set -l skip_next 0
+    set -l seen_double_dash 0
+    for tok in $tokens
+        if test $seen_double_dash -eq 1
+            set -a words "$tok"
+            set prev_flag ''
+            continue
+        end
+        if test "$tok" = --
+            set seen_double_dash 1
+            set prev_flag ''
+            continue
+        end
+        if test $skip_next -eq 1
+            set skip_next 0
+            set prev_flag ''
+            continue
+        end
+        if string match -q -- '-*' "$tok"
+            if string match -q -- '*=*' "$tok"
+                set prev_flag ''
+            else if __omarchy_flag_takes_value "$tok" "$words[1]"
+                set skip_next 1
+                set prev_flag "$tok"
+            else
+                set prev_flag ''
+            end
+        else
+            set -a words "$tok"
+            set prev_flag ''
+        end
+    end
+    if test -n "$prev_flag"
+        __omarchy_complete_flag_value "$prev_flag" "$mode"
+        return 0
+    end
+    set -l matched_route ''
+    set -l arg_idx 0
+    set -l nwords (count $words)
+    if test $nwords -gt 0
+        for len in (seq $nwords -1 1)
+            set -l candidate (string join ' ' $words[1..$len])
+            if __omarchy_is_known_node "$candidate"
+                set matched_route "$candidate"
+                set arg_idx (math $nwords - $len)
+                break
+            end
+        end
+        if test -z "$matched_route"
+            return 0
+        end
+    end
+    if string match -qr -- '^(--[a-zA-Z0-9_-]+)=' "$cur"
+        set -l eq_parts (string split -m 1 '=' -- "$cur")
+        set -l f_name "$eq_parts[1]"
+        __omarchy_complete_flag_value "$f_name" "$mode"
+        if test (count $__omarchy_comp_results) -gt 0
+            set -l prefixed
+            for item in $__omarchy_comp_results
+                set -a prefixed "$f_name=$item"
+            end
+            set -g __omarchy_comp_results $prefixed
+        end
+        return 0
+    end
+    __omarchy_emit_flags "$matched_route"
+    if test $arg_idx -eq 0
+        __omarchy_emit_subcommands "$matched_route"
+    end
+    __omarchy_emit_positional "$matched_route" $arg_idx "$mode"
+    return 0
+end
+
+function __omarchy_begin_completion_update
+    set -l foreign
+    for line in (builtin complete -c omarchy)
+        if not contains -- "$line" $__omarchy_owned_completions
+            set -a foreign "$line"
+        end
+    end
+    builtin complete -c omarchy -e
+    for line in $foreign
+        set -l toks
+        printf '%s\n' "$line" | read -at toks
+        if test (count $toks) -ge 2; and test "$toks[1]" = complete
+            builtin complete $toks[2..-1]
+        end
+    end
+    set -g __omarchy_foreign_baseline (builtin complete -c omarchy)
+end
+
+function __omarchy_end_completion_update
+    set -g __omarchy_owned_completions
+    for line in (builtin complete -c omarchy)
+        if not contains -- "$line" $__omarchy_foreign_baseline
+            set -a __omarchy_owned_completions "$line"
+        end
+    end
+    set -e __omarchy_foreign_baseline
+end
+
+function __omarchy_clear_static
+    set -g __omarchy_static_active 0
+    set -g __omarchy_static_ctx ''
+    __omarchy_begin_completion_update
+    builtin complete -c omarchy -n 'test "$__omarchy_allow_files" = 1' -F
+    builtin complete -c omarchy -n '__omarchy_prepare_completions' -f -a '$__omarchy_comp_results'
+    __omarchy_end_completion_update
+end
+
+function __omarchy_prepare_completions
+    if test "$__omarchy_static_active" = 1
+        __omarchy_clear_static
+    end
+    __omarchy_resolve_context tab
+    set -l cur (commandline -ct)
+    if string match -q -- '-*' "$cur"; and not string match -q -- '--*=*' "$cur"
+        set -g __omarchy_comp_results $__omarchy_flag_results
+        return 0
+    end
+    if test (count $__omarchy_comp_results) -eq 0 -a $__omarchy_allow_files -eq 1
+        return 1
+    end
+    return 0
+end
+
+function __omarchy_define_autosuggest_sync
+    function __omarchy_sync_autosuggest
+        set -l tokens (commandline -opc)
+        if test (count $tokens) -eq 0; or test "$tokens[1]" != omarchy
+            if test "$__omarchy_static_active" = 1
+                __omarchy_clear_static
+            end
+            return
+        end
+        set -l cur (commandline -ct)
+        set -l eq_prefix ''
+        if string match -qr -- '^(--[a-zA-Z0-9_-]+)=' "$cur"
+            set eq_prefix (string replace -r '^(--[a-zA-Z0-9_-]+=).*$' '$1' -- "$cur")
+        end
+        set -l ctx_key (string join \x1f -- $tokens)"\x1e$eq_prefix"
+        if test "$__omarchy_static_active" = 1 -a "$ctx_key" = "$__omarchy_static_ctx"
+            return
+        end
+        __omarchy_resolve_context autosuggest
+        set -g __omarchy_static_active 1
+        set -g __omarchy_static_ctx "$ctx_key"
+        __omarchy_begin_completion_update
+        if test (count $__omarchy_comp_results) -gt 0
+            set -l formatted
+            for item in $__omarchy_comp_results
+                set -l parts (string split -m 1 \t -- "$item")
+                set -l c (string escape -- "$parts[1]")
+                if set -q parts[2]; and test -n "$parts[2]"
+                    set -l d (string escape -- "$parts[2]")
+                    set -a formatted "$c\\t$d"
+                else
+                    set -a formatted "$c"
+                end
+            end
+            set -l arg_str (string join ' ' -- $formatted)
+            if test $__omarchy_allow_files -eq 1
+                builtin complete -c omarchy -F -a "$arg_str"
+            else
+                builtin complete -c omarchy -f -a "$arg_str"
+            end
+        else if test $__omarchy_allow_files -eq 1
+            builtin complete -c omarchy -F
+        else
+            builtin complete -c omarchy -f
+        end
+        for fitem in $__omarchy_flag_results
+            set -l fparts (string split -m 1 \t -- "$fitem")
+            set -l fname "$fparts[1]"
+            set -l fdesc ''
+            if set -q fparts[2]
+                set fdesc "$fparts[2]"
+            end
+            if string match -q -- '--*' "$fname"
+                set -l lname (string sub -s 3 -- "$fname")
+                if test -n "$lname"
+                    if test -n "$fdesc"
+                        builtin complete -c omarchy -f -l "$lname" -d "$fdesc"
+                    else
+                        builtin complete -c omarchy -f -l "$lname"
+                    end
+                end
+            else if string match -qr -- '^-[a-zA-Z0-9]$' "$fname"
+                set -l sname (string sub -s 2 -- "$fname")
+                if test -n "$fdesc"
+                    builtin complete -c omarchy -f -s "$sname" -d "$fdesc"
+                else
+                    builtin complete -c omarchy -f -s "$sname"
+                end
+            end
+        end
+        __omarchy_end_completion_update
+    end
 end
 
 function __omarchy_fallback_complete
@@ -944,9 +1067,70 @@ function __omarchy_fallback_complete
     end
 end
 
-function __omarchy_is_trusted_cache -a cache_dir cache_file
-    test -d "$cache_dir" -a ! -L "$cache_dir" -a -O "$cache_dir"; or return 1
-    test -f "$cache_file" -a ! -L "$cache_file" -a -O "$cache_file"; or return 1
+function __omarchy_is_private_path -a target
+    test -e "$target" -a ! -L "$target" -a -O "$target"; or return 1
+    set -l ls_line (command ls -ld -- "$target" 2>/dev/null); or return 1
+    not string match -qr '^.{5}w|^.{8}w' -- "$ls_line"
+end
+
+function __omarchy_is_trusted_cache_dir -a cache_base cache_dir
+    if test -e "$cache_base" -o -L "$cache_base"
+        test -d "$cache_base"; and __omarchy_is_private_path "$cache_base"; or return 1
+    end
+    if test -e "$cache_dir" -o -L "$cache_dir"
+        test -d "$cache_dir"; and __omarchy_is_private_path "$cache_dir"; or return 1
+    end
+    set -l probe "$cache_base"
+    while not test -e "$probe" -o -L "$probe"
+        set -l parent (path dirname "$probe")
+        if test "$parent" = "$probe"
+            break
+        end
+        set probe "$parent"
+    end
+    set -l cur (path resolve "$probe" 2>/dev/null)
+    test -n "$cur" -a -d "$cur"; or return 1
+    while true
+        set -l ls_line (command ls -ld -- "$cur" 2>/dev/null); or return 1
+        if string match -qr '^.{5}w|^.{8}w' -- "$ls_line"; and not string match -qr '^.{9}[tT]' -- "$ls_line"
+            return 1
+        end
+        set -l parent (path dirname "$cur")
+        if test "$parent" = "$cur"
+            break
+        end
+        set cur "$parent"
+    end
+    return 0
+end
+
+function __omarchy_load_tsv_cache -a cache_file expected_stamp
+    __omarchy_is_private_path "$cache_file"; or return 1
+    test -f "$cache_file"; or return 1
+    set -l raw ''
+    read -z raw <"$cache_file"
+    test -n "$raw"; or return 1
+    set -l lines (string split \n -- "$raw")
+    if test (count $lines) -gt 0; and test -z "$lines[-1]"
+        set -e lines[-1]
+    end
+    if test (count $lines) -lt 2
+        return 1
+    end
+    if test "$lines[1]" != "STAMP	$expected_stamp"
+        return 1
+    end
+    if test "$lines[-1]" != "END	$expected_stamp"
+        return 1
+    end
+    set -g __omarchy_known_nodes
+    if test (count $lines) -ge 3; and string match -q 'NODES	*' -- "$lines[2]"
+        set -l ncols (string split \t -- "$lines[2]")
+        if test (count $ncols) -ge 2
+            set -g __omarchy_known_nodes $ncols[2..-1]
+        end
+    end
+    set -g __omarchy_cache_lines $lines
     return 0
 end
 
@@ -954,41 +1138,47 @@ function __omarchy_bootstrap_completions
     set -l omarchy_path (command -s omarchy 2>/dev/null); or return 0
     set -l resolved_omarchy (path resolve "$omarchy_path")
     set -l bin_dir (path dirname "$resolved_omarchy")
-    set -l stamp "$resolved_omarchy:"(path mtime "$resolved_omarchy" 2>/dev/null)":"(path mtime "$bin_dir" 2>/dev/null)
+    set -l all_mtimes (path mtime "$resolved_omarchy" "$bin_dir" $bin_dir/omarchy* 2>/dev/null)
+    set -l mtime_sum 0
+    if test (count $all_mtimes) -gt 0
+        set mtime_sum (math --scale=0 (string join + -- $all_mtimes))
+    end
+    set -l stamp "$resolved_omarchy:"(count $all_mtimes)":$mtime_sum"
 
     set -l cache_base "$XDG_CACHE_HOME"
     if test -z "$cache_base"
         set cache_base "$HOME/.cache"
     end
     set -l cache_dir "$cache_base/omarchy"
-    set -l cache_file "$cache_dir/fish-completions-v1.fish"
+    set -l cache_file "$cache_dir/fish-completions-v2.tsv"
 
-    set -l first_line ''
-    if __omarchy_is_trusted_cache "$cache_dir" "$cache_file"
-        read first_line <"$cache_file"
-    end
-
-    if test "$first_line" != "# omarchy-stamp: $stamp"
-        if command -q python3; and test ! -L "$cache_dir" -a ! -L "$cache_file"
+    set -l loaded 0
+    if __omarchy_is_trusted_cache_dir "$cache_base" "$cache_dir"
+        if __omarchy_load_tsv_cache "$cache_file" "$stamp"
+            set loaded 1
+        else if command -q python3; and test ! -L "$cache_file"
             __omarchy_compile_cache "$omarchy_path" "$resolved_omarchy" "$cache_file" "$stamp"
-        end
-        set first_line ''
-        if __omarchy_is_trusted_cache "$cache_dir" "$cache_file"
-            read first_line <"$cache_file"
+            if __omarchy_is_trusted_cache_dir "$cache_base" "$cache_dir"; and __omarchy_load_tsv_cache "$cache_file" "$stamp"
+                set loaded 1
+            end
         end
     end
 
-    if test "$first_line" = "# omarchy-stamp: $stamp"
+    if test $loaded -eq 1
         set -g __omarchy_fallback_active 0
-        source "$cache_file"
+        __omarchy_define_autosuggest_sync
+        __omarchy_clear_static
     else
         set -g __omarchy_fallback_active 1
         set -g __omarchy_static_active 0
         set -g __omarchy_static_ctx ''
-        functions -e __omarchy_sync_autosuggest __omarchy_clear_static __omarchy_prepare_completions
-        complete -c omarchy -e
-        complete -c omarchy -f -a '(__omarchy_fallback_complete)'
-        complete -c omarchy -n 'test -z "$(__omarchy_fallback_complete)"' -F
+        set -g __omarchy_cache_lines
+        set -g __omarchy_known_nodes
+        functions -e __omarchy_sync_autosuggest
+        __omarchy_begin_completion_update
+        builtin complete -c omarchy -f -a '(__omarchy_fallback_complete)'
+        builtin complete -c omarchy -n 'test -z "$(__omarchy_fallback_complete)"' -F
+        __omarchy_end_completion_update
     end
 end
 

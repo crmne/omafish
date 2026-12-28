@@ -288,7 +288,7 @@ class OmarchyCompletionsTests(unittest.TestCase):
                 complete --do-complete "omarchy hyprland monitor scaling --"
             """
             res = subprocess.run(
-                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                [FISH, "--no-config", "-i", "-c", probe, str(COMPLETION_FILE)],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -338,7 +338,8 @@ class OmarchyCompletionsTests(unittest.TestCase):
             )
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertNotIn("freshroute", first.stdout)
-            self.assertTrue((cache_dir / "omarchy/fish-completions-v1.fish").is_file())
+            self.assertTrue((cache_dir / "omarchy/fish-completions-v2.tsv").is_file())
+            self.assertFalse((cache_dir / "omarchy/fish-completions-v1.fish").exists())
 
             # Advance mtime on `omarchy` binary and add a brand-new command route.
             write_omarchy_fixture(
@@ -735,22 +736,20 @@ class OmarchyCompletionsTests(unittest.TestCase):
             isolated_bin = tmp / "bin"
             isolated_bin.mkdir()
             (isolated_bin / "fish").symlink_to(Path(FISH).resolve())
-            omarchy_bin = write_omarchy_fixture(isolated_bin)
+            write_omarchy_fixture(isolated_bin)
 
             cache_dir = tmp / "cache/omarchy"
             cache_dir.mkdir(parents=True, mode=0o700)
-            resolved = omarchy_bin.resolve()
-            stamp = f"{resolved}:{int(resolved.stat().st_mtime)}:{int(isolated_bin.resolve().stat().st_mtime)}"
-            evil = tmp / "evil.fish"
-            evil.write_text(f"# omarchy-stamp: {stamp}\nset -g PWNED_FROM_SYMLINK 1\n", encoding="utf-8")
-            (cache_dir / "fish-completions-v1.fish").symlink_to(evil)
+            evil = tmp / "evil.tsv"
+            evil.write_text("STAMP\tfake\nSUB\t\tpwned_sub\x1fEvil\nEND\tfake\n", encoding="utf-8")
+            (cache_dir / "fish-completions-v2.tsv").symlink_to(evil)
 
             res = subprocess.run(
                 [
                     str(isolated_bin / "fish"),
                     "--no-config",
                     "-c",
-                    'source "$argv[1]"; set -q PWNED_FROM_SYMLINK; and echo PWNED; or echo SAFE',
+                    'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"; complete --do-complete "omarchy "',
                     str(COMPLETION_FILE),
                 ],
                 env={"PATH": str(isolated_bin), "HOME": str(tmp), "XDG_CACHE_HOME": str(tmp / "cache")},
@@ -758,7 +757,245 @@ class OmarchyCompletionsTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "SAFE")
+            self.assertIn("FB:1", res.stdout)
+            self.assertNotIn("pwned_sub", res.stdout)
+
+    def test_truncated_or_world_writable_or_symlinked_tmp_cache_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            cache_base = tmp / "cache"
+            cache_file = cache_base / "omarchy/fish-completions-v2.tsv"
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(cache_base),
+            )
+
+            # 1. Build a valid cache first so we have a real matching STAMP line.
+            warm = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(warm.returncode, 0, warm.stderr)
+            self.assertIn("FB:0", warm.stdout)
+            self.assertTrue(cache_file.is_file(), f"Expected {cache_file} to exist")
+            valid_text = cache_file.read_text(encoding="utf-8")
+            first_line = valid_text.splitlines()[0]
+            self.assertTrue(first_line.startswith("STAMP\t"))
+
+            # 2. Truncate cache (intact STAMP header, missing END footer) with no python3 on PATH to avoid recompile.
+            cache_file.write_text(f"{first_line}\nSUB\t\ttheme\x1fTheme\n", encoding="utf-8")
+            os.chmod(cache_file, 0o600)
+            no_py_bin = tmp / "nopy_bin"
+            no_py_bin.mkdir()
+            (no_py_bin / "fish").symlink_to(Path(FISH).resolve())
+            for item in bin_dir.iterdir():
+                (no_py_bin / item.name).symlink_to(item)
+            no_py_env = {"PATH": f"{no_py_bin}:/bin:/usr/bin", "HOME": str(tmp), "XDG_CACHE_HOME": str(cache_base)}
+            # Force python3 absence by placing an empty non-executable or checking via isolated bin only
+            only_fish_bin = tmp / "only_fish"
+            only_fish_bin.mkdir()
+            (only_fish_bin / "fish").symlink_to(Path(FISH).resolve())
+            (only_fish_bin / "omarchy").symlink_to(bin_dir / "omarchy")
+            for tool in ("ls", "head", "sort", "seq", "tr"):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    (only_fish_bin / tool).symlink_to(Path(tool_path).resolve())
+            isolated_env = {"PATH": str(only_fish_bin), "HOME": str(tmp), "XDG_CACHE_HOME": str(cache_base)}
+
+            trunc = subprocess.run(
+                [str(only_fish_bin / "fish"), "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env=isolated_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(trunc.returncode, 0, trunc.stderr)
+            self.assertIn("FB:1", trunc.stdout)
+
+            # 3. Restore full valid cache content, but make it world-writable (0666).
+            cache_file.write_text(valid_text, encoding="utf-8")
+            os.chmod(cache_file, 0o666)
+            writable_file = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(writable_file.returncode, 0, writable_file.stderr)
+            # Compiler repairs or replaces it if dir is trusted; test loader directly without python3:
+            cache_file.write_text(valid_text, encoding="utf-8")
+            os.chmod(cache_file, 0o666)
+            writable_load = subprocess.run(
+                [str(only_fish_bin / "fish"), "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env=isolated_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(writable_load.returncode, 0, writable_load.stderr)
+            self.assertIn("FB:1", writable_load.stdout)
+
+            # 4. World-writable cache_base (0777) + pre-planted temp symlink must not clobber target and must fall back.
+            bad_base = tmp / "shared_cache"
+            bad_om_dir = bad_base / "omarchy"
+            bad_om_dir.mkdir(parents=True, mode=0o777)
+            os.chmod(bad_base, 0o777)
+            os.chmod(bad_om_dir, 0o777)
+            victim = tmp / "victim.txt"
+            victim.write_text("UNTOUCHED", encoding="utf-8")
+            (bad_om_dir / "fish-completions-v2.tsv").symlink_to(victim)
+            bad_env = dict(env, XDG_CACHE_HOME=str(bad_base))
+            bad_res = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_res.returncode, 0, bad_res.stderr)
+            self.assertIn("FB:1", bad_res.stdout)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED")
+
+    def test_inplace_sibling_script_edit_invalidates_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            omarchy_bin = write_omarchy_fixture(bin_dir)
+            sib = bin_dir / "omarchy-sib"
+            sib.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sib.chmod(0o755)
+
+            base_t = int(time.time()) - 100
+            os.utime(omarchy_bin, (base_t, base_t))
+            os.utime(sib, (base_t, base_t))
+            os.utime(bin_dir, (base_t, base_t))
+
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            first = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertNotIn("inplacefresh", first.stdout)
+
+            # Update command output, preserve omarchy_bin and bin_dir mtimes, bump ONLY omarchy-sib mtime.
+            write_omarchy_fixture(
+                bin_dir,
+                extra_commands=[
+                    {
+                        "route": "omarchy inplacefresh",
+                        "routes": ["omarchy inplacefresh"],
+                        "group": "inplacefresh",
+                        "name": "",
+                        "summary": "Added via in-place sibling edit",
+                        "args": "",
+                        "aliases": [],
+                        "hidden": False,
+                    }
+                ],
+            )
+            os.utime(omarchy_bin, (base_t, base_t))
+            os.utime(sib, (base_t + 30, base_t + 30))
+            os.utime(bin_dir, (base_t, base_t))
+
+            second = subprocess.run(
+                [FISH, "--no-config", "-c", 'source "$argv[1]"; complete --do-complete "omarchy "', str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("inplacefresh\t", second.stdout)
+
+    def test_foreign_completions_preserved_across_bootstrap_and_static_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                complete -c omarchy -l user-pre -d "User 'pre' flag"
+                source "$argv[1]"
+                complete -c omarchy -n "__fish_use_subcommand" -l plugin-mid -d "Mid flag"
+                commandline -r 'omarchy theme '
+                __omarchy_sync_autosuggest
+                commandline -r 'omarchy models '
+                __omarchy_sync_autosuggest
+                __omarchy_clear_static
+                echo "=== TABLE ==="
+                complete -c omarchy
+                echo "=== FLAGS ==="
+                complete --do-complete "omarchy --"
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-i", "-c", probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            _, after_table = res.stdout.split("=== TABLE ===", 1)
+            table_out, flags_out = after_table.split("=== FLAGS ===", 1)
+            user_pre_lines = [ln for ln in table_out.splitlines() if "user-pre" in ln]
+            plugin_mid_lines = [ln for ln in table_out.splitlines() if "plugin-mid" in ln]
+            self.assertEqual(len(user_pre_lines), 1, table_out)
+            self.assertEqual(len(plugin_mid_lines), 1, table_out)
+            self.assertIn("--user-pre\tUser 'pre' flag", flags_out)
+            self.assertIn("--plugin-mid\tMid flag", flags_out)
+            self.assertIn("--help\tShow help", flags_out)
+
+    @unittest.skipUnless(shutil.which("timeout"), "timeout binary is required")
+    def test_slow_live_provider_bounded_during_autosuggest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            omarchy_bin = write_omarchy_fixture(bin_dir)
+            text = omarchy_bin.read_text(encoding="utf-8").replace(
+                "printf 'Tokyo Night\\nCatppuccin\\n'",
+                "sleep 2\nprintf 'Tokyo Night\\n'",
+            )
+            omarchy_bin.write_text(text, encoding="utf-8")
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            # Pre-compile cache first so timing measures only live provider execution
+            subprocess.run([FISH, "--no-config", "-c", 'source "$argv[1]"', str(COMPLETION_FILE)], env=env, check=True)
+            t0 = time.monotonic()
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-i",
+                    "-c",
+                    'source "$argv[1]"; commandline -r "omarchy theme set "; __omarchy_sync_autosuggest',
+                    str(COMPLETION_FILE),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertLess(elapsed, 1.3, f"Autosuggest provider blocked for {elapsed:.2f}s")
 
     def test_no_em_dashes_in_omafish_files(self) -> None:
         for path in (COMPLETION_FILE, CONF_FILE, README_FILE):
