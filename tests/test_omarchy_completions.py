@@ -791,13 +791,6 @@ class OmarchyCompletionsTests(unittest.TestCase):
             # 2. Truncate cache (intact STAMP header, missing END footer) with no python3 on PATH to avoid recompile.
             cache_file.write_text(f"{first_line}\nSUB\t\ttheme\x1fTheme\n", encoding="utf-8")
             os.chmod(cache_file, 0o600)
-            no_py_bin = tmp / "nopy_bin"
-            no_py_bin.mkdir()
-            (no_py_bin / "fish").symlink_to(Path(FISH).resolve())
-            for item in bin_dir.iterdir():
-                (no_py_bin / item.name).symlink_to(item)
-            no_py_env = {"PATH": f"{no_py_bin}:/bin:/usr/bin", "HOME": str(tmp), "XDG_CACHE_HOME": str(cache_base)}
-            # Force python3 absence by placing an empty non-executable or checking via isolated bin only
             only_fish_bin = tmp / "only_fish"
             only_fish_bin.mkdir()
             (only_fish_bin / "fish").symlink_to(Path(FISH).resolve())
@@ -817,7 +810,7 @@ class OmarchyCompletionsTests(unittest.TestCase):
             self.assertEqual(trunc.returncode, 0, trunc.stderr)
             self.assertIn("FB:1", trunc.stdout)
 
-            # 3. Restore full valid cache content, but make it world-writable (0666).
+            # 3. Restore full valid cache content, make it world-writable (0666): compiler replaces it with 0600; loader without python3 rejects 0666.
             cache_file.write_text(valid_text, encoding="utf-8")
             os.chmod(cache_file, 0o666)
             writable_file = subprocess.run(
@@ -827,7 +820,8 @@ class OmarchyCompletionsTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(writable_file.returncode, 0, writable_file.stderr)
-            # Compiler repairs or replaces it if dir is trusted; test loader directly without python3:
+            self.assertIn("FB:0", writable_file.stdout)
+            self.assertEqual(cache_file.stat().st_mode & 0o777, 0o600)
             cache_file.write_text(valid_text, encoding="utf-8")
             os.chmod(cache_file, 0o666)
             writable_load = subprocess.run(
@@ -839,7 +833,7 @@ class OmarchyCompletionsTests(unittest.TestCase):
             self.assertEqual(writable_load.returncode, 0, writable_load.stderr)
             self.assertIn("FB:1", writable_load.stdout)
 
-            # 4. World-writable cache_base (0777) + pre-planted temp symlink must not clobber target and must fall back.
+            # 4. World-writable cache_base (0777) + symlinked target path must not clobber target and must fall back.
             bad_base = tmp / "shared_cache"
             bad_om_dir = bad_base / "omarchy"
             bad_om_dir.mkdir(parents=True, mode=0o777)
@@ -1107,6 +1101,188 @@ class OmarchyCompletionsTests(unittest.TestCase):
             self.assertNotIn("--json", fb_pos_words)
             self.assertIn("--json", fb_flg_words)
             self.assertIn("--force", fb_flg_words)
+
+    def test_nested_missing_xdg_cache_home_set_in_config_fish_creates_parents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+
+            nested_cache = tmp / "deep/missing/parent/cache"
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "initial_cache"),
+            )
+            res = subprocess.run(
+                [
+                    FISH,
+                    "--no-config",
+                    "-c",
+                    'set -gx XDG_CACHE_HOME "$argv[2]"; source "$argv[1]"; echo "FB:$__omarchy_fallback_active"',
+                    str(COMPLETION_FILE),
+                    str(nested_cache),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("FB:0", res.stdout)
+            self.assertTrue((nested_cache / "omarchy/fish-completions-v2.tsv").is_file())
+            for created in (tmp / "deep", tmp / "deep/missing", tmp / "deep/missing/parent", nested_cache):
+                self.assertEqual(created.stat().st_mode & 0o777, 0o700)
+
+    def test_foreign_owned_sticky_ancestor_rejected_by_loader(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(bin_dir)
+
+            seed_cache = tmp / "seed_cache"
+            seed_env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(seed_cache),
+            )
+            subprocess.run([FISH, "--no-config", "-c", 'source "$argv[1]"', str(COMPLETION_FILE)], env=seed_env, check=True)
+
+            fake_bin = tmp / "fake_ls_bin"
+            fake_bin.mkdir()
+            (fake_bin / "fish").symlink_to(Path(FISH).resolve())
+            (fake_bin / "omarchy").symlink_to(bin_dir / "omarchy")
+            real_ls = Path(shutil.which("ls")).resolve()
+            sticky_anc = tmp / "foreign_sticky"
+            sticky_anc.mkdir(mode=0o700)
+            fk_cache = sticky_anc / "cache"
+            (fk_cache / "omarchy").mkdir(parents=True, mode=0o700)
+            shutil.copy2(seed_cache / "omarchy/fish-completions-v2.tsv", fk_cache / "omarchy/fish-completions-v2.tsv")
+
+            fake_ls = fake_bin / "ls"
+            fake_ls.write_text(
+                f'#!/bin/sh\n'
+                f'for last; do :; done\n'
+                f'if [ "$last" = "{sticky_anc}" ]; then\n'
+                f'  printf "drwxrwxrwt 2 9999 9999 40 Jan 1 00:00 %s\\n" "$last"\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'exec "{real_ls}" "$@"\n',
+                encoding="utf-8",
+            )
+            fake_ls.chmod(0o755)
+            for tool in ("head", "sort", "seq", "tr"):
+                tp = shutil.which(tool)
+                if tp:
+                    (fake_bin / tool).symlink_to(Path(tp).resolve())
+
+            fk_res = subprocess.run(
+                [str(fake_bin / "fish"), "--no-config", "-c", 'source "$argv[1]"; echo "FB:$__omarchy_fallback_active"', str(COMPLETION_FILE)],
+                env={"PATH": str(fake_bin), "HOME": str(tmp), "XDG_CACHE_HOME": str(fk_cache)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fk_res.returncode, 0, fk_res.stderr)
+            self.assertIn("FB:1", fk_res.stdout)
+
+    def test_routes_with_question_mark_or_backslash_match_tsv_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            write_omarchy_fixture(
+                bin_dir,
+                extra_commands=[
+                    {
+                        "route": "omarchy why? check",
+                        "routes": ["omarchy why? check"],
+                        "group": "why?",
+                        "name": "check",
+                        "summary": "Question mark route",
+                        "args": "<yes|no>",
+                        "aliases": [],
+                        "hidden": False,
+                    },
+                    {
+                        "route": r"omarchy slash\path run",
+                        "routes": [r"omarchy slash\path run"],
+                        "group": r"slash\path",
+                        "name": "run",
+                        "summary": "Backslash route",
+                        "args": "<fast|slow>",
+                        "aliases": [],
+                        "hidden": False,
+                    },
+                ],
+            )
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = r"""
+                source "$argv[1]"
+                set -g __omarchy_comp_results
+                __omarchy_emit_subcommands 'why?'
+                __omarchy_emit_positional 'why? check' 0 tab
+                __omarchy_emit_subcommands 'slash\path'
+                __omarchy_emit_positional 'slash\path run' 0 tab
+                printf '%s\n' $__omarchy_comp_results
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            words = [ln.split("\t", 1)[0] for ln in res.stdout.splitlines() if ln.strip()]
+            for expected in ("check", "yes", "no", "run", "fast", "slow"):
+                self.assertIn(expected, words, res.stdout)
+
+    def test_fallback_filters_flags_and_ranges_from_mixed_pipe_enums(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            omarchy_bin = bin_dir / "omarchy"
+            omarchy_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            omarchy_bin.chmod(0o755)
+
+            leaf = bin_dir / "omarchy-leaf"
+            leaf.write_text("#!/bin/sh\n# omarchy:args=[1|3|always|--active|--disable]\nexit 0\n", encoding="utf-8")
+            leaf.chmod(0o755)
+
+            tone = bin_dir / "omarchy-tone"
+            tone.write_text("#!/bin/sh\n# omarchy:args=[-100..100|dark|natural|bright]\nexit 0\n", encoding="utf-8")
+            tone.chmod(0o755)
+
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                source "$argv[1]"
+                echo "=== LEAF ==="
+                complete --do-complete "omarchy leaf "
+                echo "=== TONE ==="
+                complete --do-complete "omarchy tone "
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            _, rest = res.stdout.split("=== LEAF ===", 1)
+            leaf_out, tone_out = rest.split("=== TONE ===", 1)
+            leaf_words = [ln.split("\t", 1)[0] for ln in leaf_out.splitlines() if ln.strip()]
+            tone_words = [ln.split("\t", 1)[0] for ln in tone_out.splitlines() if ln.strip()]
+            self.assertEqual(sorted(leaf_words), ["1", "3", "always"])
+            self.assertEqual(sorted(tone_words), ["bright", "dark", "natural"])
 
     def test_no_em_dashes_in_omafish_files(self) -> None:
         for path in (COMPLETION_FILE, CONF_FILE, README_FILE):

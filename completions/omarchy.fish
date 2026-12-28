@@ -499,14 +499,18 @@ def ensure_trusted_cache_dir(cache_path):
             if st.st_uid != uid or (st.st_mode & 0o022) != 0:
                 raise PermissionError(f"Refusing untrusted cache directory: {target}")
 
-    probe = cache_base
+    probe = cache_dir
+    missing = []
     while not probe.exists() and not probe.is_symlink() and probe != probe.parent:
+        missing.append(probe)
         probe = probe.parent
-    if probe.is_symlink():
-        # System root symlinks such as /var -> private/var on macOS resolve to root-owned dirs
-        pst = os.lstat(probe)
-        if pst.st_uid not in (uid, 0):
-            raise PermissionError(f"Refusing foreign symlink ancestor: {probe}")
+
+    for lex_anc in (probe, *probe.parents):
+        lst = os.lstat(lex_anc)
+        if stat.S_ISLNK(lst.st_mode):
+            if lex_anc in (cache_base, cache_dir) or lst.st_uid not in (uid, 0):
+                raise PermissionError(f"Refusing untrusted symlink ancestor: {lex_anc}")
+
     resolved_anc = probe.resolve()
     for anc in (resolved_anc, *resolved_anc.parents):
         ast = os.stat(anc)
@@ -515,12 +519,16 @@ def ensure_trusted_cache_dir(cache_path):
         if (ast.st_mode & 0o022) != 0 and (ast.st_mode & stat.S_ISVTX) == 0:
             raise PermissionError(f"Refusing writable non-sticky ancestor: {anc}")
 
-    for target in (cache_base, cache_dir):
-        if not target.exists():
-            os.mkdir(target, 0o700)
+    for target in reversed(missing):
+        os.mkdir(target, 0o700)
         tst = os.lstat(target)
         if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode) or tst.st_uid != uid or (tst.st_mode & 0o022) != 0:
             raise PermissionError(f"Cache directory failed post-mkdir validation: {target}")
+
+    for target in (cache_base, cache_dir):
+        tst = os.lstat(target)
+        if stat.S_ISLNK(tst.st_mode) or not stat.S_ISDIR(tst.st_mode) or tst.st_uid != uid or (tst.st_mode & 0o022) != 0:
+            raise PermissionError(f"Cache directory failed validation: {target}")
     return cache_dir
 
 
@@ -715,21 +723,12 @@ function __omarchy_is_known_node -a route
     contains -- "$route" $__omarchy_known_nodes
 end
 
-function __omarchy_escape_glob -a text
-    if test -z "$text"
-        return
-    end
-    set -l esc (string replace -a '\\' '\\\\' -- "$text")
-    set esc (string replace -a '*' '\*' -- "$esc")
-    string replace -a '?' '\?' -- "$esc"
-end
-
 function __omarchy_emit_subcommands -a route
     set -l esc ''
     if test -n "$route"
-        set esc (__omarchy_escape_glob "$route")
+        set esc (string escape --style=regex -- "$route")
     end
-    set -l hit (string match -- "SUB	$esc	*" $__omarchy_cache_lines)
+    set -l hit (string match -r -- "^SUB\\t$esc\\t.*" $__omarchy_cache_lines)
     if test (count $hit) -gt 0
         set -l cols (string split \t -- "$hit[1]")
         if test (count $cols) -ge 3
@@ -741,9 +740,9 @@ end
 function __omarchy_emit_flags -a route
     set -l esc ''
     if test -n "$route"
-        set esc (__omarchy_escape_glob "$route")
+        set esc (string escape --style=regex -- "$route")
     end
-    set -l hit (string match -- "FLG	$esc	*" $__omarchy_cache_lines)
+    set -l hit (string match -r -- "^FLG\\t$esc\\t.*" $__omarchy_cache_lines)
     if test (count $hit) -gt 0
         set -l cols (string split \t -- "$hit[1]")
         if test (count $cols) -ge 3
@@ -755,16 +754,16 @@ end
 function __omarchy_emit_positional -a route idx mode
     set -l esc ''
     if test -n "$route"
-        set esc (__omarchy_escape_glob "$route")
+        set esc (string escape --style=regex -- "$route")
     end
-    set -l vhit (string match -- "VAR	$esc	*" $__omarchy_cache_lines)
+    set -l vhit (string match -r -- "^VAR\\t$esc\\t.*" $__omarchy_cache_lines)
     if test (count $vhit) -gt 0
         set -l vcols (string split \t -- "$vhit[1]")
         if test (count $vcols) -ge 3; and test $idx -ge $vcols[3]
             set idx $vcols[3]
         end
     end
-    set -l phit (string match -- "POS	$esc:$idx	*" $__omarchy_cache_lines)
+    set -l phit (string match -r -- "^POS\\t$esc:$idx\\t.*" $__omarchy_cache_lines)
     if test (count $phit) -eq 0
         return
     end
@@ -1069,15 +1068,16 @@ function __omarchy_fallback_complete
             while test $idx -le (count $tokens)
                 set -l tok "$tokens[$idx]"
                 set -l trimmed (string trim -c '<>[]' -- "$tok")
-                if string match -q -- '-*' "$trimmed"
+                set -l raw_opts (string split '|' -- "$trimmed")
+                set -l clean_opts (string match -v -- '-*' $raw_opts)
+                if test (count $clean_opts) -eq 0
                     set idx (math $idx + 1)
                     continue
                 end
                 if test $pos_seen -lt $given
                     set -l given_word "$words[(math $n + $pos_seen + 1)]"
                     if string match -q '*|*' -- "$trimmed"
-                        set -l opts (string split '|' -- "$trimmed")
-                        if not contains -- "$given_word" $opts
+                        if not contains -- "$given_word" $clean_opts
                             set matched 0
                             break
                         end
@@ -1091,9 +1091,8 @@ function __omarchy_fallback_complete
                     set idx (math $idx + 1)
                 else
                     if test $matched -eq 1
-                        set -l value (string trim -c '<>[]' -- "$tok")
-                        if string match -q '*|*' -- "$value"
-                            string split '|' -- "$value"
+                        if string match -q '*|*' -- "$trimmed"
+                            printf '%s\n' $clean_opts
                         else if not string match -qr '^[<\[]' -- "$tok"
                             echo "$tok"
                         end
@@ -1119,6 +1118,17 @@ function __omarchy_is_trusted_cache_dir -a cache_base cache_dir
     if test -e "$cache_dir" -o -L "$cache_dir"
         test -d "$cache_dir"; and __omarchy_is_private_path "$cache_dir"; or return 1
     end
+    set -l my_uid ''
+    for ref in "$cache_base" "$HOME" .
+        if test -n "$ref" -a -e "$ref" -a ! -L "$ref" -a -O "$ref"
+            set -l ref_ls (command ls -ldn -- "$ref" 2>/dev/null)
+            set -l ref_cols (string match -ra '\S+' -- "$ref_ls")
+            if test (count $ref_cols) -ge 3
+                set my_uid "$ref_cols[3]"
+                break
+            end
+        end
+    end
     set -l probe "$cache_base"
     while not test -e "$probe" -o -L "$probe"
         set -l parent (path dirname "$probe")
@@ -1127,11 +1137,36 @@ function __omarchy_is_trusted_cache_dir -a cache_base cache_dir
         end
         set probe "$parent"
     end
+    set -l lex_cur "$probe"
+    while true
+        if test -L "$lex_cur"
+            set -l l_ls (command ls -ldn -- "$lex_cur" 2>/dev/null); or return 1
+            set -l l_cols (string match -ra '\S+' -- "$l_ls")
+            test (count $l_cols) -ge 3; or return 1
+            if test "$l_cols[3]" != 0 -a "$l_cols[3]" != "$my_uid"
+                return 1
+            end
+        end
+        set -l parent (path dirname "$lex_cur")
+        if test "$parent" = "$lex_cur"
+            break
+        end
+        set lex_cur "$parent"
+    end
     set -l cur (path resolve "$probe" 2>/dev/null)
     test -n "$cur" -a -d "$cur"; or return 1
     while true
-        set -l ls_line (command ls -ld -- "$cur" 2>/dev/null); or return 1
-        if string match -qr '^.{5}w|^.{8}w' -- "$ls_line"; and not string match -qr '^.{9}[tT]' -- "$ls_line"
+        set -l ls_line (command ls -ldn -- "$cur" 2>/dev/null); or return 1
+        set -l cols (string match -ra '\S+' -- "$ls_line")
+        test (count $cols) -ge 3; or return 1
+        if test -n "$my_uid"
+            if test "$cols[3]" != 0 -a "$cols[3]" != "$my_uid"
+                return 1
+            end
+        else if test "$cols[3]" != 0; and not test -O "$cur"
+            return 1
+        end
+        if string match -qr '^.{5}w|^.{8}w' -- "$cols[1]"; and not string match -qr '^.{9}[tT]' -- "$cols[1]"
             return 1
         end
         set -l parent (path dirname "$cur")
