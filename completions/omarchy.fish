@@ -222,19 +222,20 @@ def classify_placeholder(route, raw_token):
 
     inner_no_dots = inner.rstrip(".")
 
-    if "|" in inner_no_dots and "--" not in inner_no_dots:
+    if "|" in inner_no_dots:
         parts = [p.strip().rstrip(".") for p in inner_no_dots.split("|")]
-        lower_parts = [p.lower() for p in parts]
+        non_flag_parts = [p for p in parts if p and not p.startswith("-")]
+        lower_parts = [p.lower() for p in non_flag_parts]
         if any(k in p for p in lower_parts for k in ("file", "dir", "path", ".html", ".png", "uri")):
             if "theme" in route or "name" in lower_parts:
                 return ([], "themes_or_dirs", True, variadic)
             return ([], None, True, variadic)
-        special_nums = {"0", "90", "180", "270", "2.4", "5", "6", "75", "150", "DHCP", "Cloudflare", "Google", "AliDNS", "Custom"}
+        special_upper = {"DHCP"}
         choices = [
-            p for p in parts
-            if (is_clean_choice_word(p) and p.upper() != p) or p in special_nums
+            p for p in non_flag_parts
+            if is_clean_choice_word(p) and (not p.isupper() or p in special_upper)
         ]
-        filtered = [c for c in choices if c not in ("account", "recipe", "control", "NUMBER")]
+        filtered = [c for c in choices if c not in ("account", "recipe", "control")]
         if filtered:
             return (filtered, None, False, variadic)
 
@@ -329,7 +330,14 @@ def parse_single_command_tokens(route, tokens, node):
             break
         is_bracketed = len(tok) >= 2 and tok[0] in "[<" and tok[-1] in "]>"
         inner = tok[1:-1].strip() if is_bracketed else tok
-        if is_bracketed and re.match(r"^(--[a-zA-Z0-9]|-[a-zA-Z])", inner):
+        if is_bracketed and "|" in inner:
+            inner_segs = [seg.strip() for seg in inner.split("|") if seg.strip()]
+            if inner_segs and all(re.match(r"^(--[a-zA-Z0-9]|-[a-zA-Z])", seg) for seg in inner_segs):
+                extract_flags_from_text(inner, node)
+                i += 1
+                continue
+            extract_flags_from_text(inner, node)
+        elif is_bracketed and re.match(r"^(--[a-zA-Z0-9]|-[a-zA-Z])", inner):
             extract_flags_from_text(inner, node)
             i += 1
             continue
@@ -986,8 +994,35 @@ end
 function __omarchy_fallback_complete
     set -l omarchy_path (command -s omarchy 2>/dev/null); or return
     set -l bin_dir (path dirname (path resolve "$omarchy_path"))
+    set -l cur (commandline -ct)
     set -l all_words (commandline -opc)[2..-1]
     set -l words (string match -v -- '-*' $all_words)
+
+    if string match -q -- '-*' "$cur"
+        set -l flag_cands -h --help
+        if test (count $words) -eq 0
+            set -a flag_cands -v --version
+        else if test "$words[1]" = commands
+            set -a flag_cands --all --json --markdown --check
+        end
+        for n in (seq (count $words) -1 0)
+            set -l command_path "$bin_dir/"(string join - omarchy $words[1..$n])
+            test $n -eq 0; and set command_path "$bin_dir/omarchy"
+            test -f "$command_path" -a -x "$command_path"; or continue
+            set -l header (head -n 80 "$command_path" 2>/dev/null)
+            set -l spec (printf '%s\n' $header | string match -rg '^# omarchy:args=(.*)' | head -n 1)
+            if test -n "$spec"
+                for fl in (string match -ra -- '(?<![a-zA-Z0-9])(--[a-zA-Z0-9][-a-zA-Z0-9]*|-[a-zA-Z])\b' "$spec")
+                    if not contains -- "$fl" $flag_cands
+                        set -a flag_cands "$fl"
+                    end
+                end
+            end
+            break
+        end
+        printf '%s\n' $flag_cands
+        return
+    end
 
     set -l prefix (string join - omarchy $words)
     set -l candidates
@@ -1033,9 +1068,13 @@ function __omarchy_fallback_complete
             set -l matched 1
             while test $idx -le (count $tokens)
                 set -l tok "$tokens[$idx]"
+                set -l trimmed (string trim -c '<>[]' -- "$tok")
+                if string match -q -- '-*' "$trimmed"
+                    set idx (math $idx + 1)
+                    continue
+                end
                 if test $pos_seen -lt $given
                     set -l given_word "$words[(math $n + $pos_seen + 1)]"
-                    set -l trimmed (string trim -c '<>[]' -- "$tok")
                     if string match -q '*|*' -- "$trimmed"
                         set -l opts (string split '|' -- "$trimmed")
                         if not contains -- "$given_word" $opts

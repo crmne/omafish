@@ -997,6 +997,117 @@ class OmarchyCompletionsTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertLess(elapsed, 1.3, f"Autosuggest provider blocked for {elapsed:.2f}s")
 
+    def test_numeric_and_mixed_flag_pipe_enums_and_fallback_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            omarchy_bin = write_omarchy_fixture(
+                bin_dir,
+                extra_commands=[
+                    {
+                        "route": "omarchy setup security passwordless login",
+                        "routes": ["omarchy setup security passwordless login"],
+                        "group": "setup",
+                        "name": "security-passwordless-login",
+                        "summary": "Configure passwordless login",
+                        "args": "[1|3|always|--active|--disable]",
+                        "aliases": [],
+                        "hidden": False,
+                    },
+                    {
+                        "route": "omarchy snapshot",
+                        "routes": ["omarchy snapshot"],
+                        "group": "snapshot",
+                        "name": "",
+                        "summary": "System snapshots",
+                        "args": "restore [NUMBER|backup|--cancel]",
+                        "aliases": [],
+                        "hidden": False,
+                    },
+                ],
+            )
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:{os.environ.get('PATH', '')}",
+                XDG_CACHE_HOME=str(tmp / "cache"),
+            )
+            probe = """
+                source "$argv[1]"
+                echo "=== LOGIN_POS ==="
+                complete --do-complete "omarchy setup security passwordless login "
+                echo "=== LOGIN_FLG ==="
+                complete --do-complete "omarchy setup security passwordless login --"
+                echo "=== SNAP_POS ==="
+                complete --do-complete "omarchy snapshot restore "
+                echo "=== SNAP_FLG ==="
+                complete --do-complete "omarchy snapshot restore --"
+            """
+            res = subprocess.run(
+                [FISH, "--no-config", "-c", probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            sections: dict[str, list[str]] = {}
+            cur_sec = ""
+            for ln in res.stdout.splitlines():
+                if ln.startswith("=== ") and ln.endswith(" ==="):
+                    cur_sec = ln[4:-4]
+                    sections[cur_sec] = []
+                else:
+                    sections.setdefault(cur_sec, []).append(ln.split("\t", 1)[0])
+
+            for expected in ("1", "3", "always"):
+                self.assertIn(expected, sections["LOGIN_POS"])
+            self.assertNotIn("--active", sections["LOGIN_POS"])
+            self.assertIn("--active", sections["LOGIN_FLG"])
+            self.assertIn("--disable", sections["LOGIN_FLG"])
+
+            self.assertIn("backup", sections["SNAP_POS"])
+            self.assertNotIn("NUMBER", sections["SNAP_POS"])
+            self.assertNotIn("--cancel", sections["SNAP_POS"])
+            self.assertIn("--cancel", sections["SNAP_FLG"])
+
+            # Now test pure-Fish fallback `--flag` extraction from `# omarchy:args=`
+            omarchy_bin.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            omarchy_bin.chmod(0o755)
+            leaf = bin_dir / "omarchy-leaf"
+            leaf.write_text(
+                "#!/bin/sh\n# omarchy:args=[--json] [--force] alpha|beta\nexit 0\n",
+                encoding="utf-8",
+            )
+            leaf.chmod(0o755)
+            future = time.time() + 40
+            os.utime(omarchy_bin, (future, future))
+            os.utime(leaf, (future, future))
+            os.utime(bin_dir, (future, future))
+
+            fb_probe = """
+                source "$argv[1]"
+                echo "=== FB_POS ==="
+                complete --do-complete "omarchy leaf "
+                echo "=== FB_FLG ==="
+                complete --do-complete "omarchy leaf --"
+            """
+            fb_res = subprocess.run(
+                [FISH, "--no-config", "-c", fb_probe, str(COMPLETION_FILE)],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fb_res.returncode, 0, fb_res.stderr)
+            _, after_pos = fb_res.stdout.split("=== FB_POS ===", 1)
+            fb_pos_out, fb_flg_out = after_pos.split("=== FB_FLG ===", 1)
+            fb_pos_words = [ln.split("\t", 1)[0] for ln in fb_pos_out.splitlines() if ln.strip()]
+            fb_flg_words = [ln.split("\t", 1)[0] for ln in fb_flg_out.splitlines() if ln.strip()]
+            self.assertIn("alpha", fb_pos_words)
+            self.assertIn("beta", fb_pos_words)
+            self.assertNotIn("--json", fb_pos_words)
+            self.assertIn("--json", fb_flg_words)
+            self.assertIn("--force", fb_flg_words)
+
     def test_no_em_dashes_in_omafish_files(self) -> None:
         for path in (COMPLETION_FILE, CONF_FILE, README_FILE):
             self.assertTrue(path.is_file(), f"Missing {path}")
